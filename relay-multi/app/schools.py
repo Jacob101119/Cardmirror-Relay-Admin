@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import shutil
 import threading
@@ -15,6 +16,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, Integer, String, func
 from sqlalchemy.dialects.postgresql import insert
@@ -298,7 +300,43 @@ def overview(days: int = Query(7, ge=0, le=36500)) -> dict:
             elif up and stat.school_id in schools:
                 schools[stat.school_id]["connections"] += stat.connections
                 schools[stat.school_id]["rooms"] += stat.rooms
+    backups = _backups()
     return {"days": days,
             "server": {"load": round(os.getloadavg()[0], 2), "cpus": os.cpu_count(), **_memory(), **_disk()},
             "copies": copies,
+            "last_backup": backups[0] if backups else None,
             "schools": list(schools.values())}
+
+
+# ── Backups (made nightly by backup.sh, mounted read-only into relay1) ──
+
+BACKUP_DIR = os.getenv("BACKUP_DIR", "/backups")
+_BACKUP_NAME = re.compile(r"^relay-[0-9_-]+\.sql\.gz$")
+
+
+def _backups() -> list:
+    """Newest first. Empty if the folder is missing (e.g. not relay1)."""
+    try:
+        names = [n for n in os.listdir(BACKUP_DIR) if _BACKUP_NAME.match(n)]
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        st = os.stat(os.path.join(BACKUP_DIR, name))
+        out.append({"name": name, "size_bytes": st.st_size,
+                    "created": datetime.utcfromtimestamp(st.st_mtime).isoformat() + "Z"})
+    return sorted(out, key=lambda b: b["created"], reverse=True)
+
+
+@router.get("/backups")
+def list_backups() -> dict:
+    return {"backups": _backups()}
+
+
+@router.get("/backups/{name}")
+def download_backup(name: str) -> FileResponse:
+    # Only exact backup file names, so nothing else on the server can be read.
+    path = os.path.join(BACKUP_DIR, name)
+    if not _BACKUP_NAME.match(name) or not os.path.isfile(path):
+        raise HTTPException(404, "no such backup")
+    return FileResponse(path, media_type="application/gzip", filename=name)

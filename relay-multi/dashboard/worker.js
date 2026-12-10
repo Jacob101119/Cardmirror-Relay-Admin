@@ -106,6 +106,8 @@ async function monitor(env, now = Date.now()) {
 
 const ALLOWED = [
   ["GET", /^\/api\/overview$/],
+  ["GET", /^\/api\/backups$/],
+  ["GET", /^\/api\/backups\/relay-[0-9_-]+\.sql\.gz$/],
   ["POST", /^\/api\/schools$/],
   ["POST", /^\/api\/schools\/\d+$/],
   ["POST", /^\/api\/schools\/\d+\/rotate$/],
@@ -162,10 +164,11 @@ export default {
         headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, "Content-Type": "application/json" },
         body: request.method === "POST" ? await request.text() : undefined,
       });
-      return new Response(reply.body, {
-        status: reply.status,
-        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-      });
+      // Backup downloads keep their file type and name; everything else is JSON.
+      const download = reply.ok && reply.headers.get("Content-Type") === "application/gzip";
+      const headers = { "Content-Type": download ? "application/gzip" : "application/json", "Cache-Control": "no-store" };
+      if (download) headers["Content-Disposition"] = reply.headers.get("Content-Disposition") || "attachment";
+      return new Response(reply.body, { status: reply.status, headers });
     } catch {
       return Response.json({ detail: "could not reach the relay" }, { status: 502 });
     }
@@ -220,6 +223,11 @@ const PAGE = `<!doctype html>
   th button { border: 0; background: none; padding: 0; color: var(--muted); font-size: 13px; }
   .off { color: var(--bad); font-size: 12px; margin-left: 8px; }
   #empty { padding: 20px 16px; border-top: 1px solid var(--line); }
+  #backups-panel { margin-top: 16px; }
+  #backup-info { padding: 0 16px 14px; }
+  a.button { display: inline-block; color: var(--accent); font-weight: 600; text-decoration: none;
+    border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; font-size: 13px; }
+  a.button:hover { border-color: var(--accent); }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 20px; width: min(480px, calc(100vw - 32px)); }
   dialog::backdrop { background: #0008; }
   dialog dl { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; margin: 14px 0; }
@@ -254,6 +262,11 @@ const PAGE = `<!doctype html>
     </div>
     <table><thead><tr></tr></thead><tbody></tbody></table>
     <div id="empty" class="muted" hidden></div>
+  </section>
+  <section class="panel" id="backups-panel">
+    <div class="toolbar"><h2>Backups</h2><button id="all-backups">Show all</button></div>
+    <div id="backup-info" class="muted"></div>
+    <table id="backup-list" hidden><tbody></tbody></table>
   </section>
   <p class="muted">Click a school for details. Unique users counts card-sharing codes, so it is approximate.</p>
 </main>
@@ -322,6 +335,7 @@ function renderHealth() {
   if (busy) problems.push("server load is above its core count");
   if (lowRam) problems.push("RAM is nearly full");
   if (lowDisk) problems.push("disk is nearly full");
+  if (oldBackup()) problems.push("the last backup is over 2 days old");
   setStatus(problems);
 
   const sum = (key) => data.schools.reduce((n, x) => n + x[key], 0);
@@ -417,6 +431,54 @@ function showToken(name, token) {
   $("#tokenbox").showModal();
 }
 
+function ageText(iso) {
+  const hours = (Date.now() - Date.parse(iso)) / 3600000;
+  return hours < 1 ? "less than an hour ago" : hours < 48 ? Math.round(hours) + " h ago" : Math.round(hours / 24) + " days ago";
+}
+function sizeText(bytes) {
+  return bytes < 1e6 ? Math.max(1, Math.round(bytes / 1e3)) + " KB" : (bytes / 1e6).toFixed(1) + " MB";
+}
+function downloadLink(b) {
+  const a = el("a", "Download", "button");
+  a.href = "/api/backups/" + encodeURIComponent(b.name);
+  a.download = b.name;
+  return a;
+}
+function renderBackups() {
+  const b = data.last_backup, box = $("#backup-info");
+  if (!b) {
+    box.replaceChildren("No backups yet. The first one is made at 4:00 (server time) each night.");
+    return;
+  }
+  box.replaceChildren("Latest: " + new Date(b.created).toLocaleString() + " (" + ageText(b.created) + "), " +
+    sizeText(b.size_bytes) + "  ", downloadLink(b));
+}
+function oldBackup() {
+  const b = data.last_backup;
+  return b && Date.now() - Date.parse(b.created) > 48 * 3600000;
+}
+$("#all-backups").onclick = async () => {
+  const table = $("#backup-list");
+  if (!table.hidden) { table.hidden = true; $("#all-backups").textContent = "Show all"; return; }
+  try {
+    const list = (await api("/backups")).backups;
+    table.querySelector("tbody").replaceChildren(...list.map((b) => {
+      const row = el("tr");
+      const cell = el("td");
+      cell.append(downloadLink(b));
+      row.append(el("td", new Date(b.created).toLocaleString()), el("td", sizeText(b.size_bytes)), cell);
+      return row;
+    }));
+    if (!list.length) {
+      const row = el("tr");
+      row.append(el("td", "No backups yet."));
+      table.querySelector("tbody").replaceChildren(row);
+    }
+    table.hidden = false;
+    $("#all-backups").textContent = "Hide";
+  } catch (e) { alert(e.message); }
+};
+
 async function load() {
   const mine = ++loads;
   try {
@@ -425,6 +487,7 @@ async function load() {
     data = fresh;
     renderHealth();
     renderTable();
+    renderBackups();
     $("#updated").textContent = "Updated " + new Date().toLocaleTimeString();
   } catch (e) {
     if (mine !== loads) return;

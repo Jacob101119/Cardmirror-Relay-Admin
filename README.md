@@ -10,7 +10,7 @@ Everything lives in `relay-multi/`:
     nginx/nginx.conf     sends each room to one copy, card sharing to copy 1
     docker-compose.yml   Postgres, 4 relays, nginx, optional HTTPS (Caddy)
     dashboard/           the Cloudflare Worker
-    backup.sh            daily database backup (see section 6)
+    backup.sh            nightly database backup, scheduled by setup.sh (section 6)
 
 ## 1. Start it on a test droplet (4 vCPU)
 
@@ -77,13 +77,22 @@ network). Rooms and tokens are kept; live sessions reconnect.
 
 ## 6. Backups
 
-`backup.sh` saves the database to `relay-multi/backups/` and keeps the last 14.
-To run it every night at 4:00, run `crontab -e` and add (fix the path if yours differs):
+Nothing to set up: `setup.sh` schedules `backup.sh` to run every night at 4:00
+(server time). It saves the database to `relay-multi/backups/` and keeps the last 14.
+Free; it uses the droplet's own disk.
 
-    0 4 * * * /root/Cardmirror-Relay-Admin/relay-multi/backup.sh >/dev/null 2>&1
+**Getting a copy onto your computer:** the dashboard has a **Backups** panel with
+the latest backup and a **Download** button ("Show all" lists all 14). Download one
+now and then, since a lost droplet loses the copies stored on it. The dashboard
+warns if the newest backup is over 2 days old. A backup holds school names, token
+fingerprints (not the tokens themselves), usage stats and the encrypted session and
+card data, so keep the file private.
 
-Copy a backup off the droplet now and then (`scp`), since a lost droplet loses
-these too. To restore: `gunzip -c FILE | docker compose exec -T postgres psql -U relay relay`
+If your server was set up before setup.sh did this, run `./setup.sh` once more
+(it keeps your `.env` and just adds the schedule). You can also run `./backup.sh`
+any time for an extra backup.
+
+To restore: `gunzip -c FILE | docker compose exec -T postgres psql -U relay relay`
 on a fresh database.
 
 ## 7. Capacity comparison on your own computer (Docker Desktop)

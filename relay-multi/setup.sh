@@ -21,5 +21,12 @@ if [ "$(id -u)" = 0 ]; then
   echo 'net.netfilter.nf_conntrack_max=65536' > /etc/sysctl.d/99-relay.conf
   modprobe nf_conntrack 2>/dev/null || true
   sysctl -q -p /etc/sysctl.d/99-relay.conf || true
+  # Nightly database backup at 4:00 (server time). Safe to run setup again:
+  # any older backup.sh line is replaced, not duplicated.
+  if command -v crontab >/dev/null 2>&1; then
+    JOB="0 4 * * * $(pwd)/backup.sh >/dev/null 2>&1"
+    { crontab -l 2>/dev/null | grep -v '/backup.sh' || true; echo "$JOB"; } | crontab -
+    echo "Nightly backup scheduled (4:00)"
+  fi
 fi
 ./deploy.sh
