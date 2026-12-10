@@ -299,6 +299,11 @@ check("bad school name not created", "Bad Mail" not in [x["name"] for x in ov["s
 req(P1, "POST", f"/admin/schools/{SID}", {"email": ""}, token=ADMIN)
 check("empty email clears it", next(x for x in req(P1, "GET", "/admin/overview", token=ADMIN)[1]["schools"]
                                     if x["id"] == SID)["email"] == "")
+s, ex = req(P1, "GET", "/admin/export", token=ADMIN)
+exp = {x["name"]: x for x in ex["schools"]}
+check("export lists every school with token and email", s == 200 and exp["Email High"]["email"] == "coach@email.edu"
+      and exp["Third High"]["token"] == THIRD and exp["Test High"]["token"] == NEWER, str(ex)[:300])
+check("export: relay token can't use it", req(P1, "GET", "/admin/export", token=THIRD)[0] == 401)
 req(P1, "POST", f"/admin/schools/{THIRD_ID}/rotate", token=ADMIN)
 check("rotated token is the one shown",
       req(P1, "GET", f"/admin/schools/{THIRD_ID}/token", token=ADMIN)[1]["token"] != THIRD)

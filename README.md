@@ -79,6 +79,11 @@ so you can paste a whole list. Add a contact email after a name with a comma
 You get every token at once, with buttons to copy all the setup messages or
 download them as a spreadsheet (with emails, handy for a mail merge).
 
+Above the schools list: **Copy all emails** copies every contact email
+(schools that are turned on), comma separated, ready to paste into Bcc.
+**Export to spreadsheet** gives every school's name, email, on/off, relay URL,
+token and notes: copy it straight into Google Sheets or Excel, or download a CSV.
+
 Click a school to see its details: when it was last active, a day-by-day
 chart, its contact email and notes, and **Show token** to see its token
 again any time (with an "Email it" button when the school has an email). Schools added before this feature need **New token** once

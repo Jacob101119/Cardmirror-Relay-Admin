@@ -305,6 +305,16 @@ def rotate_token(school_id: int) -> dict:
     return {"token": token}
 
 
+@router.get("/export")
+def export_schools() -> dict:
+    """Every school with its email, notes and token (empty if the token was
+    made before tokens were saved), for the dashboard's spreadsheet export."""
+    with _Session() as db:
+        rows = db.query(School).order_by(School.name).all()
+        return {"schools": [{"id": s.id, "name": s.name, "email": s.email or "", "enabled": s.enabled,
+                             "notes": s.notes or "", "token": _decrypt(s.token_enc) or ""} for s in rows]}
+
+
 @router.get("/schools/{school_id}/token")
 def show_token(school_id: int) -> dict:
     if school_id == ORIGINAL:

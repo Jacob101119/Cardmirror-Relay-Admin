@@ -107,6 +107,7 @@ async function monitor(env, now = Date.now()) {
 const ALLOWED = [
   ["GET", /^\/api\/overview$/],
   ["GET", /^\/api\/usage$/],
+  ["GET", /^\/api\/export$/],
   ["GET", /^\/api\/schools\/-?\d+\/token$/],
   ["GET", /^\/api\/backups$/],
   ["GET", /^\/api\/backups\/relay-[0-9_-]+\.sql\.gz$/],
@@ -286,6 +287,8 @@ const PAGE = `<!doctype html>
     <div class="toolbar">
       <h2>Schools <span id="count" class="muted"></span></h2>
       <input id="search" type="search" placeholder="Search name or email" aria-label="Search schools">
+      <button id="copy-emails">Copy all emails</button>
+      <button id="export">Export to spreadsheet</button>
       <button id="add" class="primary">Add schools</button>
     </div>
     <table id="schools"><thead><tr></tr></thead><tbody></tbody></table>
@@ -311,6 +314,7 @@ const PAGE = `<!doctype html>
 </dialog>
 <dialog id="tokenbox"></dialog>
 <dialog id="bulkbox"></dialog>
+<dialog id="exportbox"></dialog>
 
 <script>
 const $ = (s) => document.querySelector(s);
@@ -609,11 +613,14 @@ function openDetail(id) {
   if (!$("#detail").open) $("#detail").showModal();
 }
 
+// text can be a function, so the copy uses what is current at click time.
+async function copyText(b, label, text) {
+  try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; }
+  catch { b.textContent = "Copy failed"; }
+  setTimeout(() => { b.textContent = label; }, 2000);
+}
 function copyButton(label, text) {
-  const b = button(label, async () => {
-    try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; }
-    catch { b.textContent = "Copy failed, select the text"; }
-  });
+  const b = button(label, () => copyText(b, label, typeof text === "function" ? text() : text));
   return b;
 }
 
@@ -800,6 +807,48 @@ $("#adder").onclose = () => {
   }
 };
 $("#search").oninput = () => data && renderTable();
+
+// Emails of every school that is turned on, ready for the To/Bcc box.
+$("#copy-emails").onclick = () => {
+  const emails = data ? [...new Set(data.schools.filter((s) => s.enabled && s.email).map((s) => s.email))] : [];
+  if (!emails.length) { alert("No schools have an email yet. Add one in a school's details."); return; }
+  copyText($("#copy-emails"), "Copy all emails", emails.join(", "));
+};
+
+// Every school's name, email and token: copy (pastes into spreadsheet
+// columns) or download as CSV.
+$("#export").onclick = async () => {
+  const box = $("#exportbox");
+  box.replaceChildren(el("h2", "Export to spreadsheet"), el("p", "Loading…", "muted"));
+  box.showModal();
+  try {
+    const schools = (await api("/export")).schools;
+    const header = ["School", "Email", "Status", "Relay URL", "Token", "Notes"];
+    const rows = schools.map((s) => [s.name, s.email, s.enabled ? "on" : "off", RELAY + "/relay",
+      s.token || "(not saved: use New token)", s.notes]);
+    const clean = (v) => String(v).split("\\t").join(" ").split("\\r").join(" ").split("\\n").join(" ");
+    const tsv = [header].concat(rows).map((r) => r.map(clean).join("\\t")).join("\\n");
+    const csv = [header].concat(rows).map((r) => r.map(csvCell).join(",")).join("\\n") + "\\n";
+    const missing = schools.filter((s) => !s.token).length;
+    const copy = copyButton("Copy for spreadsheet", tsv);
+    copy.className = "primary";
+    const download = el("a", "Download CSV", "button");
+    download.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    download.download = "relay-schools.csv";
+    download.style.padding = "7px 12px";
+    const actions = el("div", undefined, "actions");
+    actions.append(copy, download, button("Close", () => box.close()));
+    const parts = [el("h2", "Export to spreadsheet"),
+      el("p", schools.length + " schools with name, email, on/off, relay URL, token and notes. " +
+        "“Copy for spreadsheet” pastes straight into Google Sheets or Excel as columns.", "muted")];
+    if (missing) parts.push(el("p", missing + " school" + (missing === 1 ? " has" : "s have") +
+      " no saved token (made before tokens were saved). Use New token in their details to get one.", "muted"));
+    parts.push(el("p", "The tokens are like passwords for the relay, so keep this file private.", "muted"), actions);
+    box.replaceChildren(...parts);
+  } catch (e) {
+    box.replaceChildren(el("h2", "Export to spreadsheet"), el("p", e.message), button("Close", () => box.close()));
+  }
+};
 $("#days").onchange = load;
 $("#metric").onchange = () => { renderUsage(); if ($("#detail").open) openDetail(openId); };
 load();
