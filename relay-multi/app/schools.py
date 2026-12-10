@@ -3,6 +3,7 @@
 Hot paths only touch in-memory data. A background thread reloads tokens every
 5 s and writes counts to Postgres, so every relay copy sees the same state.
 """
+import base64
 import hashlib
 import hmac
 import logging
@@ -15,6 +16,7 @@ import time
 from collections import Counter
 from datetime import date, datetime, timedelta
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -40,6 +42,15 @@ class School(Base):
     token_hash = Column(String, nullable=False, unique=True)
     enabled = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    token_enc = Column(String, nullable=True)  # encrypted token, so the dashboard can show it again
+    notes = Column(String, nullable=True)
+
+
+# Columns added after the first release; main.py runs these on Postgres.
+MIGRATIONS = [
+    "ALTER TABLE relay_schools ADD COLUMN IF NOT EXISTS token_enc VARCHAR",
+    "ALTER TABLE relay_schools ADD COLUMN IF NOT EXISTS notes VARCHAR",
+]
 
 
 class Usage(Base):
@@ -77,6 +88,28 @@ _Session = None
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+# School tokens are stored encrypted with a key made from STATS_SALT, which
+# lives only in .env on the server. A downloaded backup alone can't reveal them.
+def _token_key() -> AESGCM:
+    salt = os.getenv("STATS_SALT", "change-me").encode()
+    return AESGCM(hashlib.sha256(b"cardmirror school tokens|" + salt).digest())
+
+
+def _encrypt(token: str) -> str:
+    nonce = secrets.token_bytes(12)
+    return "v1:" + base64.urlsafe_b64encode(nonce + _token_key().encrypt(nonce, token.encode(), None)).decode()
+
+
+def _decrypt(stored: str | None) -> str | None:
+    if not stored or not stored.startswith("v1:"):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(stored[3:])
+        return _token_key().decrypt(raw[:12], raw[12:], None).decode()
+    except Exception:  # STATS_SALT changed, or the value is damaged
+        return None
 
 
 # ── Hot path (no database) ───────────────────────────────────────────
@@ -205,7 +238,8 @@ class NewSchool(BaseModel):
 
 
 class SchoolChange(BaseModel):
-    enabled: bool
+    enabled: bool | None = None
+    notes: str | None = Field(None, max_length=2000)
 
 
 def _new_token() -> str:
@@ -225,16 +259,20 @@ def add_school(body: NewSchool) -> dict:
     with _Session() as db:
         if db.query(School).filter(School.name == body.name.strip()).first():
             raise HTTPException(409, "a school with that name already exists")
-        school = School(name=body.name.strip(), token_hash=_hash(token))
+        school = School(name=body.name.strip(), token_hash=_hash(token), token_enc=_encrypt(token))
         db.add(school)
         db.commit()
-        return {"id": school.id, "token": token}  # shown once, only the hash is stored
+        return {"id": school.id, "token": token}
 
 
 @router.post("/schools/{school_id}")
 def change_school(school_id: int, body: SchoolChange) -> dict:
     with _Session() as db:
-        _get(db, school_id).enabled = body.enabled
+        school = _get(db, school_id)
+        if body.enabled is not None:
+            school.enabled = body.enabled
+        if body.notes is not None:
+            school.notes = body.notes.strip() or None
         db.commit()
     return {"ok": True}
 
@@ -243,8 +281,22 @@ def change_school(school_id: int, body: SchoolChange) -> dict:
 def rotate_token(school_id: int) -> dict:
     token = _new_token()
     with _Session() as db:
-        _get(db, school_id).token_hash = _hash(token)
+        school = _get(db, school_id)
+        school.token_hash, school.token_enc = _hash(token), _encrypt(token)
         db.commit()
+    return {"token": token}
+
+
+@router.get("/schools/{school_id}/token")
+def show_token(school_id: int) -> dict:
+    if school_id == ORIGINAL:
+        token = os.getenv("RELAY_TOKEN") or None
+    else:
+        with _Session() as db:
+            token = _decrypt(_get(db, school_id).token_enc)
+    if not token:
+        raise HTTPException(404, "This token wasn't saved (it was made before tokens could be "
+                                 "viewed again). Use New token to make one you can view any time.")
     return {"token": token}
 
 
@@ -274,11 +326,18 @@ def overview(days: int = Query(7, ge=0, le=36500)) -> dict:
     since = date.min if days == 0 else date.today() - timedelta(days=days - 1)
     fresh = datetime.utcnow() - timedelta(seconds=45)
     with _Session() as db:
-        schools = {s.id: {"id": s.id, "name": s.name, "enabled": s.enabled}
+        schools = {s.id: {"id": s.id, "name": s.name, "enabled": s.enabled, "notes": s.notes or ""}
                    for s in db.query(School).order_by(School.name)}
-        schools[ORIGINAL] = {"id": ORIGINAL, "name": "Original token", "enabled": True}
+        schools[ORIGINAL] = {"id": ORIGINAL, "name": "Original token", "enabled": True, "notes": ""}
         for row in schools.values():
-            row.update({m: 0 for m in METRICS}, unique_users=0, connections=0, rooms=0)
+            row.update({m: 0 for m in METRICS}, unique_users=0, connections=0, rooms=0, last_active=None)
+        # Last day with any activity, over all time (not just the chosen range).
+        for table in (Usage, Seen):
+            for school, day in db.query(table.school_id, func.max(table.day)).group_by(table.school_id):
+                if school in schools and day is not None:
+                    day = day.isoformat()
+                    if schools[school]["last_active"] is None or day > schools[school]["last_active"]:
+                        schools[school]["last_active"] = day
         for school, metric, n in (db.query(Usage.school_id, Usage.metric, func.sum(Usage.count))
                                   .filter(Usage.day >= since)
                                   .group_by(Usage.school_id, Usage.metric)):
@@ -306,6 +365,37 @@ def overview(days: int = Query(7, ge=0, le=36500)) -> dict:
             "copies": copies,
             "last_backup": backups[0] if backups else None,
             "schools": list(schools.values())}
+
+
+@router.get("/usage")
+def usage(days: int = Query(30, ge=0, le=36500), school: int | None = None) -> dict:
+    """Day-by-day totals for the chart: all schools, or one. days=0 = all time."""
+    today = date.today()
+    with _Session() as db:
+        q = db.query(Usage.day, Usage.metric, func.sum(Usage.count))
+        u = db.query(Seen.day, func.count(func.distinct(Seen.user_hash)))
+        if days:
+            since = today - timedelta(days=days - 1)
+            q, u = q.filter(Usage.day >= since), u.filter(Seen.day >= since)
+        if school is not None:
+            q, u = q.filter(Usage.school_id == school), u.filter(Seen.school_id == school)
+        rows = q.group_by(Usage.day, Usage.metric).all()
+        users = u.group_by(Seen.day).all()
+    if not days:
+        first = min([r[0] for r in rows] + [r[0] for r in users] + [today])
+        since = first
+    out = {}
+    d = since
+    while d <= today:
+        out[d] = {"day": d.isoformat(), **{m: 0 for m in METRICS}, "unique_users": 0}
+        d += timedelta(days=1)
+    for day, metric, n in rows:
+        if day in out:
+            out[day][metric] = int(n)
+    for day, n in users:
+        if day in out:
+            out[day]["unique_users"] = int(n)
+    return {"days": list(out.values())}
 
 
 # ── Backups (made nightly by backup.sh, mounted read-only into relay1) ──

@@ -260,6 +260,35 @@ check("room still works after the school's token is rotated",
       req(P2, "POST", f"/relay/rooms/{room}/updates", b"after-rotate", token=NEWER)[0] == 202)
 member.close()
 
+print("== saved tokens, notes, last active, daily usage")
+s, b = req(P1, "GET", f"/admin/schools/{SID}/token", token=ADMIN)
+check("current token can be viewed again", s == 200 and b["token"] == NEWER, str(b))
+s, b = req(P1, "POST", "/admin/schools", {"name": "Third High"}, token=ADMIN)
+THIRD_ID, THIRD = b["id"], b["token"]
+check("new school's token viewable", req(P1, "GET", f"/admin/schools/{THIRD_ID}/token", token=ADMIN)[1]["token"] == THIRD)
+check("original token viewable", req(P1, "GET", "/admin/schools/-1/token", token=ADMIN)[1]["token"] == ORIG)
+check("unknown school's token -> 404", req(P1, "GET", "/admin/schools/9999/token", token=ADMIN)[0] == 404)
+check("relay token can't view tokens", req(P1, "GET", f"/admin/schools/{SID}/token", token=THIRD)[0] == 401)
+check("save notes", req(P1, "POST", f"/admin/schools/{SID}", {"notes": "  Coach: Ms. Lee  "}, token=ADMIN)[0] == 200)
+check("notes too long -> 422", req(P1, "POST", f"/admin/schools/{SID}", {"notes": "x" * 2001}, token=ADMIN)[0] == 422)
+s, ov = req(P1, "GET", "/admin/overview", token=ADMIN)
+row = next(x for x in ov["schools"] if x["id"] == SID)
+third = next(x for x in ov["schools"] if x["id"] == THIRD_ID)
+check("notes saved and trimmed, school still on", row["notes"] == "Coach: Ms. Lee" and row["enabled"] is True, str(row))
+check("last active is today for a used school", row["last_active"] == time.strftime("%Y-%m-%d"), str(row["last_active"]))
+check("last active empty for an unused school", third["last_active"] is None, str(third))
+s, u = req(P1, "GET", "/admin/usage?days=14", token=ADMIN)
+check("usage: 14 days, oldest first, today last", s == 200 and len(u["days"]) == 14
+      and u["days"][-1]["day"] == time.strftime("%Y-%m-%d"), str(u)[:200])
+check("usage: today's counts match", u["days"][-1]["cards_sent"] >= 2 and u["days"][-1]["unique_users"] >= 2, str(u["days"][-1]))
+s, u1 = req(P1, "GET", f"/admin/usage?days=0&school={THIRD_ID}", token=ADMIN)
+check("usage for one school, all time", s == 200 and all(d["cards_sent"] == 0 for d in u1["days"]), str(u1)[:200])
+s, ua = req(P1, "GET", "/admin/usage?days=0", token=ADMIN)
+check("usage all time ends today", s == 200 and ua["days"][-1]["day"] == time.strftime("%Y-%m-%d"))
+req(P1, "POST", f"/admin/schools/{THIRD_ID}/rotate", token=ADMIN)
+check("rotated token is the one shown",
+      req(P1, "GET", f"/admin/schools/{THIRD_ID}/token", token=ADMIN)[1]["token"] != THIRD)
+
 bdir = os.environ.get("BACKUP_DIR")
 if bdir:
     print("== backups")

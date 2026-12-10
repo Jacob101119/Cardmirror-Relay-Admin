@@ -73,6 +73,12 @@ Open the URL it prints. Any username works; the password is DASH_PASSWORD.
 There is no limit on login attempts, so use a password manager to make it, or
 put Cloudflare Access in front.
 
+Click a school to see its details: when it was last active, a day-by-day
+chart, notes (contact person, teams), and **Show token** to see its token
+again any time. Schools added before this feature need **New token** once
+before their token can be shown. Never change `STATS_SALT` in `.env`: saved
+tokens and unique-user counts depend on it.
+
 ## 5. Updating
 
 Keep this repo **private**. `.env` is already ignored; never commit it.
@@ -102,9 +108,10 @@ Free; it uses the droplet's own disk.
 **Getting a copy onto your computer:** the dashboard has a **Backups** panel with
 the latest backup and a **Download** button ("Show all" lists all 14). Download one
 now and then, since a lost droplet loses the copies stored on it. The dashboard
-warns if the newest backup is over 2 days old. A backup holds school names, token
-fingerprints (not the tokens themselves), usage stats and the encrypted session and
-card data, so keep the file private.
+warns if the newest backup is over 2 days old. A backup holds school names and notes,
+usage stats, school tokens (encrypted with a key made from `STATS_SALT`, which
+stays in `.env` on the server) and the encrypted session and card data, so keep
+the file private.
 
 If your server was set up before setup.sh did this, run `./setup.sh` once more
 (it keeps your `.env` and just adds the schedule). You can also run `./backup.sh`

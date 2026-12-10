@@ -347,8 +347,10 @@ async def _lifespan(_app: FastAPI):
         conn.execute(text("SELECT pg_advisory_xact_lock(424242)"))
         Base.metadata.create_all(conn)
         schools.Base.metadata.create_all(conn)
-        if engine.dialect.name == "postgresql":  # databases made before school_id existed
+        if engine.dialect.name == "postgresql":  # databases made before these columns existed
             conn.execute(text("ALTER TABLE relay_rooms ADD COLUMN IF NOT EXISTS school_id INTEGER"))
+            for sql in schools.MIGRATIONS:
+                conn.execute(text(sql))
     schools.start(SessionLocal)
     if os.getenv("RUN_SWEEPER", "1") == "1":
         threading.Thread(target=_sweeper_loop, daemon=True).start()

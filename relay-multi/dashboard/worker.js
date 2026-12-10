@@ -106,6 +106,8 @@ async function monitor(env, now = Date.now()) {
 
 const ALLOWED = [
   ["GET", /^\/api\/overview$/],
+  ["GET", /^\/api\/usage$/],
+  ["GET", /^\/api\/schools\/-?\d+\/token$/],
   ["GET", /^\/api\/backups$/],
   ["GET", /^\/api\/backups\/relay-[0-9_-]+\.sql\.gz$/],
   ["POST", /^\/api\/schools$/],
@@ -224,11 +226,26 @@ const PAGE = `<!doctype html>
   .off { color: var(--bad); font-size: 12px; margin-left: 8px; }
   #empty { padding: 20px 16px; border-top: 1px solid var(--line); }
   #backups-panel { margin-top: 16px; }
+  #usage-panel { margin-bottom: 16px; }
+  .chart { position: relative; padding: 0 16px 8px; }
+  .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .chart .axis { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chart .grid { stroke: var(--line); stroke-width: 1; }
+  .chart .bar { fill: var(--accent); }
+  .chart .hit { fill: transparent; }
+  .chart .hit:hover + .bar, .chart .bar.on { opacity: .75; }
+  .tip { position: absolute; pointer-events: none; background: var(--text); color: var(--panel);
+    font-size: 12px; padding: 4px 8px; border-radius: 6px; white-space: nowrap; transform: translate(-50%, -100%); }
+  .chart details { margin-top: 4px; } .chart summary { cursor: pointer; }
+  .chart details table td { padding: 4px 8px; }
+  textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; width: 100%; min-height: 70px; resize: vertical; }
+  dialog { max-height: calc(100vh - 32px); overflow: auto; }
   #backup-info { padding: 0 16px 14px; }
   a.button { display: inline-block; color: var(--accent); font-weight: 600; text-decoration: none;
     border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; font-size: 13px; }
   a.button:hover { border-color: var(--accent); }
-  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 20px; width: min(480px, calc(100vw - 32px)); }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 20px; width: min(560px, calc(100vw - 32px)); }
   dialog::backdrop { background: #0008; }
   dialog dl { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; margin: 14px 0; }
   dialog dt { color: var(--muted); } dialog dd { margin: 0; text-align: right; }
@@ -254,6 +271,17 @@ const PAGE = `<!doctype html>
   <div id="status" role="status">Checking the relay…</div>
   <div id="tiles" class="tiles"></div>
   <div id="copies"></div>
+  <section class="panel" id="usage-panel">
+    <div class="toolbar">
+      <h2 id="usage-title">Usage over time</h2>
+      <select id="metric" aria-label="What to chart">
+        <option value="cards_sent">Card sends</option><option value="edits">Edits</option>
+        <option value="room_joins">Room joins</option><option value="unique_users">Unique users</option>
+        <option value="errors">Errors</option>
+      </select>
+    </div>
+    <div id="usage-chart" class="chart"></div>
+  </section>
   <section class="panel">
     <div class="toolbar">
       <h2>Schools <span id="count" class="muted"></span></h2>
@@ -268,7 +296,7 @@ const PAGE = `<!doctype html>
     <div id="backup-info" class="muted"></div>
     <table id="backup-list" hidden><tbody></tbody></table>
   </section>
-  <p class="muted">Click a school for details. Unique users counts card-sharing codes, so it is approximate.</p>
+  <p class="muted">Click a school for its details, token, notes and chart. Unique users counts card-sharing codes, so it is approximate.</p>
 </main>
 
 <dialog id="detail"></dialog>
@@ -285,9 +313,9 @@ const PAGE = `<!doctype html>
 const $ = (s) => document.querySelector(s);
 const RELAY = $("meta[name=relay]").content;
 const COLUMNS = [["name","School"],["connections","Online now"],["rooms","Rooms now"],
-  ["unique_users","Unique users"],["cards_sent","Card sends"],["errors","Errors"]];
-const DETAILS = COLUMNS.slice(1).concat([["rooms_created","Rooms made"],["room_joins","Room joins"],["edits","Edits"]]);
-let data = null, sortKey = "name", openId = null, loads = 0;
+  ["unique_users","Unique users"],["cards_sent","Card sends"],["errors","Errors"],["last_active","Last active"]];
+const DETAILS = COLUMNS.slice(1, -1).concat([["rooms_created","Rooms made"],["room_joins","Room joins"],["edits","Edits"]]);
+let data = null, usage = null, sortKey = "name", openId = null, loads = 0;
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -302,6 +330,127 @@ function button(label, action, cls) {
   return b;
 }
 const num = (n) => Number(n).toLocaleString();
+const METRIC_NAMES = { cards_sent: "card sends", edits: "edits", room_joins: "room joins",
+  unique_users: "unique users", errors: "errors" };
+
+function localDay(d) {
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function lastActive(school) {
+  if (school.connections > 0) return "Now";
+  if (!school.last_active) return "Never";
+  const ago = Math.round((Date.parse(localDay(new Date())) - Date.parse(school.last_active)) / 86400000);
+  return ago <= 0 ? "Today" : ago === 1 ? "Yesterday" : ago + " days ago";
+}
+function activeKey(school) {
+  return school.connections > 0 ? "9999" : school.last_active || "";
+}
+function cellText(school, key) {
+  return key === "last_active" ? lastActive(school) : num(school[key]);
+}
+// The chart covers the chosen range, but at least 14 days so it has a shape.
+function chartDays() {
+  const days = Number($("#days").value);
+  return days > 0 && days < 14 ? 14 : days;
+}
+function rangeText() {
+  const days = chartDays();
+  return days === 0 ? "all time" : "last " + days + " days";
+}
+function dayLabel(iso) {
+  return new Date(iso + "T12:00:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+const SVG = "http://www.w3.org/2000/svg";
+function svg(tag, attrs, text) {
+  const node = document.createElementNS(SVG, tag);
+  for (const k in attrs) node.setAttribute(k, attrs[k]);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function niceMax(n) {
+  if (n <= 4) return 4;
+  const step = Math.pow(10, Math.floor(Math.log10(n)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * step >= n) return m * step;
+  return 10 * step;
+}
+
+// Bar chart of one metric per day. Long ranges are grouped so there are at
+// most 92 bars (unique users then shows the busiest day in each group).
+function barChart(box, days, metric) {
+  const size = Math.max(1, Math.ceil(days.length / 92));
+  const bars = [];
+  for (let i = 0; i < days.length; i += size) {
+    const group = days.slice(i, i + size);
+    const values = group.map((d) => d[metric]);
+    bars.push({ from: group[0].day, to: group[group.length - 1].day,
+      value: metric === "unique_users" ? Math.max(...values) : values.reduce((a, b) => a + b, 0) });
+  }
+  const label = (b) => b.from === b.to ? dayLabel(b.from) : dayLabel(b.from) + " – " + dayLabel(b.to);
+  const peak = Math.max(0, ...bars.map((b) => b.value));
+  if (!peak) {
+    box.replaceChildren(el("p", "No " + METRIC_NAMES[metric] + " in this period.", "muted"));
+    return;
+  }
+  // Drawn at the size it is shown, so the labels stay readable in the popup too.
+  const pad = parseFloat(getComputedStyle(box).paddingLeft) + parseFloat(getComputedStyle(box).paddingRight);
+  const W = Math.max(300, Math.min(1000, box.clientWidth - pad || 700)), H = 190, left = 44, bottom = 22, top = 8, plotH = H - top - bottom, plotW = W - left;
+  const max = niceMax(peak), slot = plotW / bars.length, gap = Math.min(2, slot * 0.25), bw = slot - gap;
+  const chart = svg("svg", { viewBox: "0 0 " + W + " " + H, role: "img",
+    "aria-label": "Bar chart of " + METRIC_NAMES[metric] + " per " + (size === 1 ? "day" : size + " days") });
+  for (const f of [0, 0.5, 1]) {
+    const y = top + plotH - f * plotH;
+    chart.append(svg("line", { x1: left, x2: W, y1: y, y2: y, class: "grid" }),
+      svg("text", { x: left - 6, y: y + 4, "text-anchor": "end", class: "axis" }, num(max * f)));
+  }
+  const tip = el("div", undefined, "tip");
+  tip.hidden = true;
+  bars.forEach((b, i) => {
+    const x = left + i * slot + gap / 2, h = (b.value / max) * plotH, y = top + plotH - h;
+    const r = Math.min(4, bw / 2, h);
+    const hit = svg("rect", { x: left + i * slot, y: top, width: slot, height: plotH, class: "hit" });
+    const bar = h <= 0 ? svg("rect", { x: x, y: y, width: bw, height: 0, class: "bar" }) :
+      svg("path", { class: "bar", d: "M" + x + "," + (top + plotH) + "V" + (y + r) + "Q" + x + "," + y + " " + (x + r) + "," + y +
+        "H" + (x + bw - r) + "Q" + (x + bw) + "," + y + " " + (x + bw) + "," + (y + r) + "V" + (top + plotH) + "Z" });
+    hit.append(svg("title", {}, label(b) + ": " + num(b.value) + " " + METRIC_NAMES[metric]));
+    hit.onmouseenter = () => {
+      tip.textContent = label(b) + ": " + num(b.value) + " " + METRIC_NAMES[metric];
+      const rect = chart.getBoundingClientRect(), outer = box.getBoundingClientRect(), scale = rect.width / W;
+      tip.hidden = false;
+      const half = tip.offsetWidth / 2, center = rect.left - outer.left + (x + bw / 2) * scale;
+      tip.style.left = Math.min(Math.max(center, half), outer.width - half) + "px";
+      tip.style.top = Math.max(0, rect.top - outer.top + y * scale - 4) + "px";
+      bar.classList.add("on");
+    };
+    hit.onmouseleave = () => { tip.hidden = true; bar.classList.remove("on"); };
+    chart.append(hit, bar);
+  });
+  const ticks = bars.length === 1 ? [0] : [0, Math.floor((bars.length - 1) / 2), bars.length - 1];
+  for (const i of ticks) {
+    chart.append(svg("text", { x: left + i * slot + slot / 2, y: H - 6, class: "axis",
+      "text-anchor": i === 0 && ticks.length > 1 ? "start" : i === bars.length - 1 && ticks.length > 1 ? "end" : "middle" },
+      dayLabel(bars[i].from)));
+  }
+  const table = el("details");
+  table.append(el("summary", "Show as table", "muted"));
+  const t = el("table"), tb = el("tbody");
+  for (const b of bars.slice().reverse()) {
+    const row = el("tr");
+    row.append(el("td", label(b)), el("td", num(b.value)));
+    tb.append(row);
+  }
+  t.append(tb);
+  table.append(t);
+  const open = box.querySelector("details") && box.querySelector("details").open;
+  table.open = !!open;
+  box.replaceChildren(chart, tip, table);
+}
+
+function renderUsage() {
+  const metric = $("#metric").value;
+  $("#usage-title").textContent = "Usage over time (" + rangeText() + ")";
+  if (usage) barChart($("#usage-chart"), usage, metric);
+}
 
 async function api(path, body) {
   const options = body === undefined ? {} :
@@ -362,11 +511,12 @@ function renderTable() {
   }));
   const q = $("#search").value.trim().toLowerCase();
   const shown = data.schools.filter((s) => s.name.toLowerCase().includes(q)).sort((a, b) =>
-    sortKey === "name" ? a.name.localeCompare(b.name) : b[sortKey] - a[sortKey]);
+    sortKey === "name" ? a.name.localeCompare(b.name) :
+    sortKey === "last_active" ? activeKey(b).localeCompare(activeKey(a)) : b[sortKey] - a[sortKey]);
   $("tbody").replaceChildren(...shown.map((school) => {
     const row = el("tr");
     for (const [key, label] of COLUMNS) {
-      const td = el("td", key === "name" ? undefined : num(school[key]));
+      const td = el("td", key === "name" ? undefined : cellText(school, key));
       td.dataset.label = label;
       if (key === "name") {
         const wrap = el("span");
@@ -388,8 +538,46 @@ function openDetail(id) {
   openId = id;
   const school = data.schools.find((s) => s.id === id);
   const list = el("dl");
-  for (const [key, label] of DETAILS) list.append(el("dt", label), el("dd", num(school[key])));
+  list.append(el("dt", "Last active"), el("dd", lastActive(school)));
+  for (const [key, label] of DETAILS) {
+    const live = key === "connections" || key === "rooms";
+    list.append(el("dt", live ? label : label + " (" + rangeText().replace("last ", "") + ")"), el("dd", num(school[key])));
+  }
+  const chartBox = el("div", undefined, "chart");
+  chartBox.style.padding = "0";
+  const chartTitle = el("p", "Daily " + METRIC_NAMES[$("#metric").value] + " (" + rangeText() + ")", "muted");
+  const parts = [el("h2", school.name + (school.enabled ? "" : " (off)")), list, chartTitle, chartBox];
+  api("/usage?days=" + chartDays() + "&school=" + id).then((reply) => {
+    if (openId === id) barChart(chartBox, reply.days, $("#metric").value);
+  }).catch((e) => chartBox.replaceChildren(el("p", e.message, "muted")));
+  if (school.id > 0) {
+    const notes = el("textarea");
+    notes.value = school.notes || "";
+    notes.maxLength = 2000;
+    notes.placeholder = "Notes: contact person, which teams use it…";
+    notes.setAttribute("aria-label", "Notes");
+    const saved = el("span", "", "muted");
+    const save = button("Save notes", async () => {
+      try {
+        await api("/schools/" + id, { notes: notes.value });
+        school.notes = notes.value.trim();
+        saved.textContent = "Saved";
+      } catch (e) { alert(e.message); }
+    });
+    notes.oninput = () => { saved.textContent = ""; };
+    const row = el("div", undefined, "actions");
+    row.style.alignItems = "center";
+    row.append(save, saved);
+    parts.push(notes, row);
+  }
   const actions = el("div", undefined, "actions");
+  actions.append(button("Show token", async () => {
+    try {
+      const token = (await api("/schools/" + id + "/token")).token;
+      $("#detail").close();
+      showToken(school.name, token, true);
+    } catch (e) { alert(e.message); }
+  }));
   if (school.id > 0) {
     actions.append(
       button(school.enabled ? "Turn off" : "Turn on", () => act(async () => {
@@ -404,7 +592,8 @@ function openDetail(id) {
       })));
   }
   actions.append(button("Close", () => $("#detail").close()));
-  $("#detail").replaceChildren(el("h2", school.name + (school.enabled ? "" : " (off)")), list, actions);
+  parts.push(actions);
+  $("#detail").replaceChildren(...parts);
   if (!$("#detail").open) $("#detail").showModal();
 }
 
@@ -416,7 +605,7 @@ function copyButton(label, text) {
   return b;
 }
 
-function showToken(name, token) {
+function showToken(name, token, again) {
   const message = "CardMirror relay setup for " + name + "\\n\\n" +
     "In CardMirror, open Settings → Card Sharing and enter:\\n" +
     "Custom relay URL: " + RELAY + "/relay\\n" +
@@ -427,7 +616,8 @@ function showToken(name, token) {
   message_button.className = "primary";
   actions.append(message_button, copyButton("Copy token only", token), button("Done", () => $("#tokenbox").close()));
   $("#tokenbox").replaceChildren(el("h2", "Token for " + name),
-    el("p", "Shown only once. Copy it before you close this.", "muted"), el("pre", message), actions);
+    el("p", again ? "Anyone with this token can use the relay as " + name + ", so share it only with their team."
+      : "You can see it again any time from the school's details.", "muted"), el("pre", message), actions);
   $("#tokenbox").showModal();
 }
 
@@ -482,12 +672,15 @@ $("#all-backups").onclick = async () => {
 async function load() {
   const mine = ++loads;
   try {
-    const fresh = await api("/overview?days=" + $("#days").value);
+    const [fresh, daily] = await Promise.all([
+      api("/overview?days=" + $("#days").value), api("/usage?days=" + chartDays())]);
     if (mine !== loads) return;
     data = fresh;
+    usage = daily.days;
     renderHealth();
     renderTable();
     renderBackups();
+    renderUsage();
     $("#updated").textContent = "Updated " + new Date().toLocaleTimeString();
   } catch (e) {
     if (mine !== loads) return;
@@ -508,6 +701,7 @@ $("#adder").onclose = () => {
 };
 $("#search").oninput = () => data && renderTable();
 $("#days").onchange = load;
+$("#metric").onchange = () => { renderUsage(); if ($("#detail").open) openDetail(openId); };
 load();
 setInterval(load, 10000);
 </script>
