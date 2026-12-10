@@ -1,7 +1,13 @@
+# Each container keeps at most 5 x 10 MB of logs, so logs can't fill the disk.
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "5" }
+
 x-relay: &relay
   build: .
   image: relay-multi
   restart: unless-stopped
+  logging: *logging
   depends_on:
     postgres:
       condition: service_healthy
@@ -19,6 +25,7 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *logging
     # 512 MB of cache keeps this small database in memory (the default is
     # 128 MB). Safe on any server with 2 GB+ of RAM; on 8 GB there is room
     # for more, but the data is small enough that it wouldn't help.
@@ -77,6 +84,7 @@ services:
   nginx:
     image: nginx:1.27-alpine
     restart: unless-stopped
+    logging: *logging
     depends_on: [relay1, relay2, relay3, relay4]
     volumes: [./nginx/nginx.conf:/etc/nginx/nginx.conf:ro]
     ports:
@@ -90,6 +98,7 @@ services:
     image: caddy:2
     profiles: [https]
     restart: unless-stopped
+    logging: *logging
     environment:
       DOMAIN: ${DOMAIN:-localhost}
     volumes:

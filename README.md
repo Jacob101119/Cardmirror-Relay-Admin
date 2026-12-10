@@ -11,6 +11,14 @@ Everything lives in `relay-multi/`:
     docker-compose.yml   Postgres, 4 relays, nginx, optional HTTPS (Caddy)
     dashboard/           the Cloudflare Worker
     backup.sh            nightly database backup, scheduled by setup.sh (section 6)
+    tests/               relay test suite (section 5)
+
+Each school's token is its own group: cards and co-editing sessions only
+reach people using the same school's token (the original token is a group of
+its own). Rotating a school's token keeps its sessions working.
+
+`setup.sh` also adds 2 GB of swap (so a memory spike slows the server instead
+of crashing Postgres) and caps Docker logs so they can't fill the disk.
 
 ## 1. Start it on a test droplet (4 vCPU)
 
@@ -68,8 +76,18 @@ put Cloudflare Access in front.
 ## 5. Updating
 
 Keep this repo **private**. `.env` is already ignored; never commit it.
-To update the server, in `relay-multi/`: `git pull && ./deploy.sh`
-(disconnects live sessions briefly).
+To update the server, in `relay-multi/`: `git pull && ./deploy.sh`.
+It restarts the relay copies one at a time, so only the rooms on the copy
+being restarted reconnect (a few seconds) and card sharing pauses briefly
+while copy 1 restarts. When an update changes Postgres settings, everyone
+reconnects once.
+
+**Tests:** GitHub runs the relay tests against real Postgres on every push
+(the repo's **Actions** tab; a red X means something broke). To run them on
+any computer with Python 3.12, in `relay-multi/`:
+
+    pip install -r app/requirements.txt
+    sh tests/run_tests.sh
 
 If the server was set up before the relay copies had fixed addresses, run
 `docker compose down` once before `./deploy.sh` (Docker has to recreate the

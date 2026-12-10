@@ -1,0 +1,57 @@
+# Runs on every push: the relay test suite against real Postgres, plus a
+# check that the Docker and shell files are valid. Free on GitHub.
+name: relay tests
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: relay, POSTGRES_PASSWORD: relay, POSTGRES_DB: relay }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U relay" --health-interval 5s --health-retries 20
+    defaults:
+      run: { working-directory: relay-multi }
+    env:
+      # Test-only values for a throwaway database; nothing real.
+      DATABASE_URL: postgresql://relay:relay@localhost:5432/relay
+      POSTGRES_PASSWORD: relay
+      RELAY_TOKEN: orig-token-test
+      ADMIN_TOKEN: test-admin-token-0123456789abcdef0123456789abcdef
+      STATS_SALT: test-salt
+      BACKUP_DIR: /tmp/relay-backups
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r app/requirements.txt
+      - name: Start two relay copies
+        working-directory: relay-multi/app
+        run: |
+          INSTANCE=relay1 RUN_SWEEPER=1 nohup uvicorn main:app --port 18501 > ../relay1.log 2>&1 &
+          sleep 3
+          INSTANCE=relay2 RUN_SWEEPER=0 nohup uvicorn main:app --port 18502 > ../relay2.log 2>&1 &
+          for i in $(seq 30); do
+            curl -sf localhost:18501/relay/health && curl -sf localhost:18502/relay/health && exit 0
+            sleep 1
+          done
+          cat ../relay*.log; exit 1
+      - run: python tests/test_relay.py 18501 18502
+      - name: Relay logs
+        if: failure()
+        run: cat relay1.log relay2.log
+      - name: Docker and shell files are valid
+        run: |
+          docker compose config -q
+          docker compose --profile https config -q
+          docker compose -f docker-compose.yml -f cpu-test-1core.yml config -q
+          docker compose -f docker-compose.yml -f cpu-test-4core.yml config -q
+          for f in *.sh tests/*.sh; do sh -n "$f"; done
+      - name: Relay image builds and runs as a non-root user
+        run: |
+          docker build -q -t relay-test .
+          test "$(docker run --rm relay-test id -u)" = 10001

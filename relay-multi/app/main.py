@@ -100,7 +100,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, Index, String, create_engine, text
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Index, Integer, String, create_engine, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
@@ -152,6 +152,9 @@ class RelayRoom(Base):
     last_activity = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     bytes_used = Column(BigInteger, default=0, nullable=False)
     tombstoned = Column(Boolean, default=False, nullable=False)
+    # School whose token created the room; only that school can use it.
+    # NULL = created before this existed (open to any valid token).
+    school_id = Column(Integer, nullable=True)
 
 
 class RelayRoomUpdate(Base):
@@ -243,6 +246,12 @@ _streams: dict[str, set["asyncio.Queue[dict]"]] = {}
 _loop: Optional[asyncio.AbstractEventLoop] = None
 
 
+def _box(school: int, recipient: str) -> str:
+    """Mailbox key. Codes are kept per school, so a card can only reach
+    people using the same school's token."""
+    return f"{school}:{recipient}"
+
+
 def _push_to_streams(recipient: str, message: dict) -> None:
     """Runs ON the event loop. A full queue sheds the push — the
     client's next catch-up poll covers it (at-least-once delivery)."""
@@ -261,6 +270,8 @@ def _push_to_streams(recipient: str, message: dict) -> None:
 # connect); presence POSTs carrying ?from=<same nonce> skip that queue
 # (no self-echo). No sid = never skipped (old clients unchanged).
 _room_streams: dict[str, dict["asyncio.Queue[dict]", Optional[str]]] = {}
+# room id → school of the people streaming it (presence never reads the DB)
+_room_school: dict[str, int] = {}
 
 
 def _push_to_room(room_id: str, frame: dict, skip_sid: Optional[str] = None) -> None:
@@ -336,6 +347,8 @@ async def _lifespan(_app: FastAPI):
         conn.execute(text("SELECT pg_advisory_xact_lock(424242)"))
         Base.metadata.create_all(conn)
         schools.Base.metadata.create_all(conn)
+        if engine.dialect.name == "postgresql":  # databases made before school_id existed
+            conn.execute(text("ALTER TABLE relay_rooms ADD COLUMN IF NOT EXISTS school_id INTEGER"))
     schools.start(SessionLocal)
     if os.getenv("RUN_SWEEPER", "1") == "1":
         threading.Thread(target=_sweeper_loop, daemon=True).start()
@@ -540,7 +553,7 @@ def post_message(
         raise HTTPException(400, "missing recipientCode")
 
     msg_id = uuid.uuid4().hex
-    row = RelayMessage(id=msg_id, recipient_code=recipient, body=payload)
+    row = RelayMessage(id=msg_id, recipient_code=_box(request.state.school, recipient), body=payload)
     db.add(row)
     db.commit()
     schools.count(request.state.school, "cards_sent")
@@ -551,7 +564,7 @@ def post_message(
     # the loop rather than touched here.
     if _loop is not None:
         message = {**payload, "msgId": msg_id, "receivedAt": _epoch_ms(row.created_at)}
-        _loop.call_soon_threadsafe(_push_to_streams, recipient, message)
+        _loop.call_soon_threadsafe(_push_to_streams, row.recipient_code, message)
     return JSONResponse({"msgId": msg_id}, status_code=202)
 
 
@@ -584,7 +597,7 @@ def get_messages(
     rows = (
         db.query(RelayMessage)
         .filter(
-            RelayMessage.recipient_code == recipient,
+            RelayMessage.recipient_code == _box(request.state.school, recipient),
             RelayMessage.created_at >= cutoff,
         )
         .order_by(RelayMessage.created_at.asc())
@@ -606,18 +619,19 @@ async def stream_messages(
     """SSE push channel: `event: hello` on connect, one `data:` frame per
     newly POSTed bundle, heartbeat comments while idle."""
     queue: "asyncio.Queue[dict]" = asyncio.Queue(maxsize=STREAM_QUEUE_MAX)
-    _streams.setdefault(recipient, set()).add(queue)
     school, token_hash = request.state.school, request.state.token_hash
+    box = _box(school, recipient)
+    _streams.setdefault(box, set()).add(queue)
     schools.seen(school, recipient)
     schools.connected(school, None)
 
     def cleanup() -> None:
         schools.disconnected(school, None)
-        peers = _streams.get(recipient)
+        peers = _streams.get(box)
         if peers is not None:
             peers.discard(queue)
             if not peers:
-                _streams.pop(recipient, None)
+                _streams.pop(box, None)
 
     async def gen() -> AsyncIterator[str]:
         yield "event: hello\ndata: {}\n\n"
@@ -645,8 +659,11 @@ async def stream_messages(
     status_code=204,
     dependencies=[Depends(require_relay_token)],
 )
-def delete_message(msg_id: str, db: Session = Depends(get_db)) -> Response:
-    db.query(RelayMessage).filter(RelayMessage.id == msg_id).delete(
+def delete_message(msg_id: str, request: Request, db: Session = Depends(get_db)) -> Response:
+    db.query(RelayMessage).filter(
+        RelayMessage.id == msg_id,
+        RelayMessage.recipient_code.startswith(_box(request.state.school, ""), autoescape=True),
+    ).delete(
         synchronize_session=False
     )
     db.commit()
@@ -656,7 +673,7 @@ def delete_message(msg_id: str, db: Session = Depends(get_db)) -> Response:
 # ── Rooms (collaboration sessions) ───────────────────────────────────
 
 
-def _room_or_error(db: Session, room_id: str, *, for_update: bool = False, for_share: bool = False) -> RelayRoom:
+def _room_or_error(db: Session, room_id: str, school: int, *, for_update: bool = False, for_share: bool = False) -> RelayRoom:
     """Load the room. `for_update` takes the row lock that serializes writers
     (compaction vs. compaction, compaction vs. the bytes_used updates);
     `for_share` lets readers see snapshot + tail from one consistent point
@@ -667,7 +684,8 @@ def _room_or_error(db: Session, room_id: str, *, for_update: bool = False, for_s
     elif for_share:
         q = q.with_for_update(read=True)
     room = q.one_or_none()
-    if room is None:
+    # Another school's room looks exactly like a missing one.
+    if room is None or room.school_id not in (None, school):
         raise HTTPException(404, "no such room")
     if room.tombstoned:
         raise HTTPException(410, "session ended")
@@ -691,7 +709,7 @@ def _room_last_seq(db: Session, room_id: str) -> int:
 @app.post("/relay/rooms", status_code=201, dependencies=[Depends(require_relay_token)])
 def create_room(request: Request, db: Session = Depends(get_db)) -> JSONResponse:
     room_id = uuid.uuid4().hex
-    db.add(RelayRoom(id=room_id))
+    db.add(RelayRoom(id=room_id, school_id=request.state.school))
     db.commit()
     schools.count(request.state.school, "rooms_created")
     logger.info("[relay] room created %s…", room_id[:8])
@@ -713,7 +731,7 @@ def post_room_update(
         raise HTTPException(400, "empty update")
     if len(raw) > MAX_UPDATE_BYTES:
         raise HTTPException(413, "update too large")
-    room = _room_or_error(db, room_id)
+    room = _room_or_error(db, room_id, request.state.school)
     if room.bytes_used + len(raw) > ROOM_CAP_BYTES:
         raise HTTPException(413, "room storage cap reached")
     b64 = base64.b64encode(raw).decode("ascii")
@@ -744,7 +762,7 @@ def get_room_updates(
     # Share lock on the room row: a compaction committing between the
     # snapshot read and the tail read would hand the client an old snapshot
     # plus a tail that starts after the NEW covers — a gap it can't fill.
-    _room_or_error(db, room_id, for_share=True)
+    _room_or_error(db, room_id, request.state.school, for_share=True)
     out: dict = {}
     snap = db.get(RelayRoomSnapshot, room_id)
     floor = after
@@ -781,6 +799,7 @@ def get_room_updates(
     dependencies=[Depends(require_relay_token)],
 )
 def post_room_snapshot(
+    request: Request,
     room_id: str,
     raw: bytes = Depends(_raw_body),
     db: Session = Depends(get_db),
@@ -799,7 +818,7 @@ def post_room_snapshot(
     # start the next before the last lands) otherwise race read-then-write,
     # and the OLDER one could roll covers_through_seq back after the newer
     # already deleted its updates — a permanent hole in the log.
-    room = _room_or_error(db, room_id, for_update=True)
+    room = _room_or_error(db, room_id, request.state.school, for_update=True)
     existing_covers = (
         db.query(RelayRoomSnapshot.covers_through_seq)
         .filter(RelayRoomSnapshot.room_id == room_id)
@@ -854,15 +873,17 @@ async def post_room_presence(
         raise HTTPException(400, "empty presence")
     if len(raw) > 64 * 1024:
         raise HTTPException(413, "presence too large")
+    if _room_school.get(room_id, request.state.school) != request.state.school:
+        raise HTTPException(404, "no such room")
     b64 = base64.b64encode(raw).decode("ascii")
     _push_to_room(room_id, {"t": "p", "blob": b64}, skip_sid=sender)
     return JSONResponse({}, status_code=202)
 
 
-def _join_room(room_id: str) -> int:
+def _join_room(room_id: str, school: int) -> int:
     """Database part of joining; runs in the threadpool."""
     with SessionLocal() as db:
-        room = _room_or_error(db, room_id)
+        room = _room_or_error(db, room_id, school)
         last_seq = _room_last_seq(db, room_id)
         room.last_activity = datetime.utcnow()
         db.commit()
@@ -891,13 +912,16 @@ async def stream_room(
             peers.pop(queue, None)
             if not peers:
                 _room_streams.pop(room_id, None)
+                _room_school.pop(room_id, None)
 
+    school, token_hash = request.state.school, request.state.token_hash
     try:
-        last_seq = await run_in_threadpool(_join_room, room_id)
+        last_seq = await run_in_threadpool(_join_room, room_id, school)
     except BaseException:
         leave()
         raise
-    school, token_hash = request.state.school, request.state.token_hash
+    if room_id in _room_streams:
+        _room_school[room_id] = school
     schools.count(school, "room_joins")
     schools.connected(school, room_id)
 
@@ -931,9 +955,9 @@ async def stream_room(
     status_code=204,
     dependencies=[Depends(require_relay_token)],
 )
-def delete_room(room_id: str, db: Session = Depends(get_db)) -> Response:
+def delete_room(room_id: str, request: Request, db: Session = Depends(get_db)) -> Response:
     room = db.get(RelayRoom, room_id)
-    if room is None:
+    if room is None or room.school_id not in (None, request.state.school):
         raise HTTPException(404, "no such room")
     if not room.tombstoned:
         room.tombstoned = True
