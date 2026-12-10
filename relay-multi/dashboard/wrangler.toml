@@ -5,3 +5,15 @@ compatibility_date = "2026-12-01"
 [vars]
 # The HTTPS address of your relay. Must be a domain name, not an IP address.
 RELAY_URL = "https://relay.example.com"
+
+# Monitoring: check the relay every minute (does nothing until the KV
+# namespace below and the ALERT_WEBHOOK secret are set; see README).
+[triggers]
+crons = ["* * * * *"]
+
+# Remembers whether an alert was already sent. Create it with
+#   npx wrangler kv namespace create STATE
+# then remove the # from the three lines below and paste the id it prints.
+# [[kv_namespaces]]
+# binding = "STATE"
+# id = "paste-the-id-here"

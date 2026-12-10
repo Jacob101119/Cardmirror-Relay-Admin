@@ -117,8 +117,40 @@ Then, in `relay-multi/` (after `./setup.sh` has made `.env`):
 close other heavy apps while testing. `./deploy.sh` puts everything back to normal.
 The droplet test in section 2 is still the real answer; this is just a cheap preview.
 
+## 8. Alerts when the relay goes down
+
+The dashboard Worker checks the relay every minute. If something is wrong two
+minutes in a row, it sends you an alert; it repeats hourly while the problem lasts
+and sends a message when it's fixed. It catches: the server unreachable, the relay
+not answering, the database down (the admin API fails), and any relay copy that
+stopped reporting.
+
+Pick where alerts go:
+
+- **Phone notifications (easiest):** install the free **ntfy** app, subscribe to a
+  long random topic name you make up (anyone who guesses it can read your alerts),
+  and use `https://ntfy.sh/YOUR-TOPIC` as the webhook.
+- **Discord:** channel settings → Integrations → Webhooks → New webhook → Copy URL.
+- **Slack:** an incoming webhook URL (`https://hooks.slack.com/...`).
+
+Then, in `relay-multi/dashboard/`:
+
+    npx wrangler kv namespace create STATE
+
+Copy the `id` it prints into `wrangler.toml` and remove the `#` from the three
+`[[kv_namespaces]]` lines. Then:
+
+    npx wrangler secret put ALERT_WEBHOOK     # paste the URL from above
+    npx wrangler deploy
+
+To test it, on the server run `docker compose stop relay3`. An alert should arrive
+within about 2–3 minutes. `docker compose start relay3` brings it back, and the
+"back up" message follows within a minute or two.
+
+The checks run on Cloudflare, not on the droplet, so they still work when the
+droplet is completely down. They need the relay's HTTPS address (section 3).
+
 ## Not done yet
 
-- Alerts when something goes down.
 - Moving data from your current relay.
 - A card-sharing load test.

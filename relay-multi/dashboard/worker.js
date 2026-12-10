@@ -1,7 +1,83 @@
 // Admin dashboard for the relay, as a single Cloudflare Worker.
-// Secrets (wrangler secret put ...): DASH_PASSWORD, ADMIN_TOKEN
+// Secrets (wrangler secret put ...): DASH_PASSWORD, ADMIN_TOKEN (and ALERT_WEBHOOK for alerts)
 // Variable (wrangler.toml): RELAY_URL = https://your-relay-domain
 // The admin token stays in the Worker and never reaches the browser.
+//
+// Monitoring (optional): every minute the Worker checks the relay and sends
+// an alert to ALERT_WEBHOOK (secret: a Discord or Slack webhook, or an ntfy.sh
+// topic URL) when something is wrong, and again when it recovers. Needs the
+// STATE KV namespace from wrangler.toml. Without both it does nothing.
+
+const STATE_KEY = "health";
+const REMIND_MS = 60 * 60 * 1000; // repeat the alert hourly while still down
+
+async function checkRelay(env) {
+  const base = env.RELAY_URL.replace(/\/$/, "");
+  const get = (path, headers) => fetch(base + path, { headers, signal: AbortSignal.timeout(10000) });
+  const why = (e) => (e.name === "TimeoutError" ? "no answer in 10 s" : e.message);
+  try {
+    const reply = await get("/relay/health");
+    if (!reply.ok) return [`relay answers ${reply.status} on /relay/health`];
+  } catch (e) {
+    return [`relay unreachable (${why(e)})`];
+  }
+  try {
+    const reply = await get("/admin/overview?days=1", { Authorization: `Bearer ${env.ADMIN_TOKEN}` });
+    if (!reply.ok) return [`admin API answers ${reply.status} (database down?)`];
+    const { copies } = await reply.json();
+    if (!copies.length) return ["no relay copies are reporting"];
+    const down = copies.filter((c) => !c.up).map((c) => c.name);
+    return down.length ? [`${down.join(", ")} not reporting`] : [];
+  } catch (e) {
+    return [`admin API unreachable (${why(e)})`];
+  }
+}
+
+async function notify(env, text) {
+  const url = env.ALERT_WEBHOOK;
+  const discord = /discord(app)?\.com\/api\/webhooks\//.test(url);
+  const slack = url.includes("hooks.slack.com/");
+  try {
+    const reply = await fetch(url, discord || slack
+      ? { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(discord ? { content: text } : { text }) }
+      : { method: "POST", headers: { "Content-Type": "text/plain; charset=utf-8" }, body: text });
+    if (!reply.ok) console.log("alert failed:", reply.status);
+    return reply.ok;
+  } catch (e) {
+    console.log("alert failed:", e.message);
+    return false;
+  }
+}
+
+async function monitor(env, now = Date.now()) {
+  if (!env.ALERT_WEBHOOK || !env.STATE || !env.RELAY_URL || !env.ADMIN_TOKEN) return;
+  const problems = await checkRelay(env);
+  const prev = JSON.parse((await env.STATE.get(STATE_KEY)) || "null");
+  const ago = (t) => `${Math.max(1, Math.round((now - t) / 60000))} min`;
+  if (!problems.length) {
+    if (prev && prev.notified && !(await notify(env, `✅ Relay is back up (problem lasted ${ago(prev.since)}).`))) return;
+    if (prev) await env.STATE.delete(STATE_KEY);
+    return;
+  }
+  const list = problems.join("; ");
+  if (!prev) {
+    // First bad check: wait for a second one, so a short blip sends nothing.
+    await env.STATE.put(STATE_KEY, JSON.stringify({ problems, since: now, notified: false, last: 0 }));
+    return;
+  }
+  const changed = prev.problems.join("; ") !== list;
+  let message = null;
+  if (!prev.notified) message = `🔴 Relay problem: ${list}`;
+  else if (changed) message = `🔴 Relay problem changed: ${list} (started ${ago(prev.since)} ago)`;
+  else if (now - prev.last >= REMIND_MS) message = `🔴 Relay still has a problem after ${ago(prev.since)}: ${list}`;
+  if (message && !(await notify(env, message))) message = null; // try again next minute
+  if (message || changed) {
+    await env.STATE.put(STATE_KEY, JSON.stringify({
+      problems, since: prev.since, notified: prev.notified || message !== null, last: message ? now : prev.last,
+    }));
+  }
+}
 
 const ALLOWED = [
   ["GET", /^\/api\/overview$/],
@@ -68,6 +144,10 @@ export default {
     } catch {
       return Response.json({ detail: "could not reach the relay" }, { status: 502 });
     }
+  },
+
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(monitor(env));
   },
 };
 
