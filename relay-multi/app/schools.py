@@ -11,8 +11,10 @@ import os
 import re
 import secrets
 import shutil
+import string
 import threading
 import time
+import unicodedata
 from collections import Counter
 from datetime import date, datetime, timedelta
 
@@ -257,8 +259,16 @@ class SchoolChange(BaseModel):
     email: str | None = Field(None, max_length=254)
 
 
-def _new_token() -> str:
-    return "cm_" + secrets.token_urlsafe(32)
+_TOKEN_CHARS = string.ascii_letters + string.digits
+
+
+def _new_token(name: str) -> str:
+    """SCHOOLNAME_ then 32 random letters and digits (about 190 bits), e.g.
+    MARIST_SCHOOL_q3Vt... The name part is only a label; the random part is
+    what makes it secret. Older cm_ tokens keep working."""
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().replace("'", "")
+    label = re.sub(r"[^A-Z0-9]+", "_", plain.upper()).strip("_")[:24].rstrip("_") or "SCHOOL"
+    return label + "_" + "".join(secrets.choice(_TOKEN_CHARS) for _ in range(32))
 
 
 def _get(db, school_id: int) -> School:
@@ -270,7 +280,7 @@ def _get(db, school_id: int) -> School:
 
 @router.post("/schools", status_code=201)
 def add_school(body: NewSchool) -> dict:
-    token = _new_token()
+    token = _new_token(body.name.strip())
     email = _clean_email(body.email)
     with _Session() as db:
         if db.query(School).filter(School.name == body.name.strip()).first():
@@ -297,9 +307,9 @@ def change_school(school_id: int, body: SchoolChange) -> dict:
 
 @router.post("/schools/{school_id}/rotate")
 def rotate_token(school_id: int) -> dict:
-    token = _new_token()
     with _Session() as db:
         school = _get(db, school_id)
+        token = _new_token(school.name)
         school.token_hash, school.token_enc = _hash(token), _encrypt(token)
         db.commit()
     return {"token": token}
