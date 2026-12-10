@@ -125,6 +125,11 @@ and sends a message when it's fixed. It catches: the server unreachable, the rel
 not answering, the database down (the admin API fails), and any relay copy that
 stopped reporting.
 
+The relay-copy check needs `ADMIN_TOKEN`; without it (for example before the
+relay is set up) the Worker still checks that the relay is up and alerts if not.
+If nothing arrives, open the Worker's Logs in Cloudflare: it logs which setting
+is missing.
+
 Pick where alerts go:
 
 - **Phone notifications (easiest):** install the free **ntfy** app, subscribe to a

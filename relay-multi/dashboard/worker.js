@@ -7,6 +7,8 @@
 // an alert to ALERT_WEBHOOK (secret: a Discord or Slack webhook, or an ntfy.sh
 // topic URL) when something is wrong, and again when it recovers. Needs the
 // STATE KV namespace from wrangler.toml. Without both it does nothing.
+// ADMIN_TOKEN is optional here: without it, only "is the relay up" is checked,
+// not whether each relay copy is reporting.
 
 const STATE_KEY = "health";
 const REMIND_MS = 60 * 60 * 1000; // repeat the alert hourly while still down
@@ -21,6 +23,7 @@ async function checkRelay(env) {
   } catch (e) {
     return [`relay unreachable (${why(e)})`];
   }
+  if (!env.ADMIN_TOKEN) return []; // basic check only until the admin token is set
   try {
     const reply = await get("/admin/overview?days=1", { Authorization: `Bearer ${env.ADMIN_TOKEN}` });
     if (!reply.ok) return [`admin API answers ${reply.status} (database down?)`];
@@ -51,7 +54,11 @@ async function notify(env, text) {
 }
 
 async function monitor(env, now = Date.now()) {
-  if (!env.ALERT_WEBHOOK || !env.STATE || !env.RELAY_URL || !env.ADMIN_TOKEN) return;
+  const missing = ["ALERT_WEBHOOK", "STATE", "RELAY_URL"].filter((name) => !env[name]);
+  if (missing.length) {
+    console.log("monitoring off, not set:", missing.join(", "));
+    return;
+  }
   const problems = await checkRelay(env);
   const prev = JSON.parse((await env.STATE.get(STATE_KEY)) || "null");
   const ago = (t) => `${Math.max(1, Math.round((now - t) / 60000))} min`;
