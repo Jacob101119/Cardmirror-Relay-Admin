@@ -119,16 +119,16 @@ The droplet test in section 2 is still the real answer; this is just a cheap pre
 
 ## 8. Alerts when the relay goes down
 
-The dashboard Worker checks the relay every minute. If something is wrong two
-minutes in a row, it sends you an alert; it repeats hourly while the problem lasts
+The dashboard Worker checks the relay every minute. If something is wrong, it
+checks again 20 seconds later (so a short blip sends nothing) and then alerts you; it repeats hourly while the problem lasts
 and sends a message when it's fixed. It catches: the server unreachable, the relay
 not answering, the database down (the admin API fails), and any relay copy that
 stopped reporting.
 
 The relay-copy check needs `ADMIN_TOKEN`; without it (for example before the
 relay is set up) the Worker still checks that the relay is up and alerts if not.
-If nothing arrives, open the Worker's Logs in Cloudflare: it logs which setting
-is missing.
+If nothing arrives, open the Worker's Logs in Cloudflare: every check logs a line
+(`relay check: ...`, `alert sent` or `alert failed`), or which setting is missing.
 
 Pick where alerts go:
 
@@ -149,7 +149,7 @@ Copy the `id` it prints into `wrangler.toml` and remove the `#` from the three
     npx wrangler deploy
 
 To test it, on the server run `docker compose stop relay3`. An alert should arrive
-within about 2–3 minutes. `docker compose start relay3` brings it back, and the
+within about 1–2 minutes. `docker compose start relay3` brings it back, and the
 "back up" message follows within a minute or two.
 
 The checks run on Cloudflare, not on the droplet, so they still work when the

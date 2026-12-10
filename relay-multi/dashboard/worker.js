@@ -12,6 +12,10 @@
 
 const STATE_KEY = "health";
 const REMIND_MS = 60 * 60 * 1000; // repeat the alert hourly while still down
+// Before the first alert, check again after this long, so a short blip sends
+// nothing. Done inside one run because KV storage can take a minute or more to
+// show a change, so a note saved one minute may not be readable the next.
+const CONFIRM_MS = 20 * 1000;
 
 async function checkRelay(env) {
   const base = env.RELAY_URL.replace(/\/$/, "");
@@ -45,7 +49,7 @@ async function notify(env, text) {
       ? { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify(discord ? { content: text } : { text }) }
       : { method: "POST", headers: { "Content-Type": "text/plain; charset=utf-8" }, body: text });
-    if (!reply.ok) console.log("alert failed:", reply.status);
+    console.log(reply.ok ? "alert sent" : `alert failed: ${reply.status} (check ALERT_WEBHOOK)`);
     return reply.ok;
   } catch (e) {
     console.log("alert failed:", e.message);
@@ -59,29 +63,31 @@ async function monitor(env, now = Date.now()) {
     console.log("monitoring off, not set:", missing.join(", "));
     return;
   }
-  const problems = await checkRelay(env);
+  let problems = await checkRelay(env);
   const prev = JSON.parse((await env.STATE.get(STATE_KEY)) || "null");
+  const alerted = Boolean(prev && prev.notified);
+  if (problems.length && !alerted) {
+    await new Promise((resolve) => setTimeout(resolve, CONFIRM_MS));
+    problems = await checkRelay(env);
+  }
+  const list = problems.join("; ");
+  console.log(`relay check: ${list || "ok"}${alerted ? " (alert already sent)" : ""}`);
   const ago = (t) => `${Math.max(1, Math.round((now - t) / 60000))} min`;
   if (!problems.length) {
-    if (prev && prev.notified && !(await notify(env, `✅ Relay is back up (problem lasted ${ago(prev.since)}).`))) return;
+    if (alerted && !(await notify(env, `✅ Relay is back up (problem lasted ${ago(prev.since)}).`))) return;
     if (prev) await env.STATE.delete(STATE_KEY);
     return;
   }
-  const list = problems.join("; ");
-  if (!prev) {
-    // First bad check: wait for a second one, so a short blip sends nothing.
-    await env.STATE.put(STATE_KEY, JSON.stringify({ problems, since: now, notified: false, last: 0 }));
-    return;
-  }
-  const changed = prev.problems.join("; ") !== list;
+  const changed = !prev || prev.problems.join("; ") !== list;
   let message = null;
-  if (!prev.notified) message = `🔴 Relay problem: ${list}`;
+  if (!alerted) message = `🔴 Relay problem: ${list}`;
   else if (changed) message = `🔴 Relay problem changed: ${list} (started ${ago(prev.since)} ago)`;
   else if (now - prev.last >= REMIND_MS) message = `🔴 Relay still has a problem after ${ago(prev.since)}: ${list}`;
   if (message && !(await notify(env, message))) message = null; // try again next minute
   if (message || changed) {
     await env.STATE.put(STATE_KEY, JSON.stringify({
-      problems, since: prev.since, notified: prev.notified || message !== null, last: message ? now : prev.last,
+      problems, since: prev ? prev.since : now, notified: alerted || message !== null,
+      last: message ? now : prev ? prev.last : 0,
     }));
   }
 }
