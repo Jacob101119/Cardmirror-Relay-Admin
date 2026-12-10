@@ -25,8 +25,8 @@ jobs:
       STATS_SALT: test-salt
       BACKUP_DIR: /tmp/relay-backups
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
       - run: pip install -r app/requirements.txt
       - name: Start two relay copies
