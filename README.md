@@ -73,6 +73,10 @@ Open the URL it prints. Any username works; the password is DASH_PASSWORD.
 There is no limit on login attempts, so use a password manager to make it, or
 put Cloudflare Access in front.
 
+**Add schools** takes one name or many (one per line, or comma separated),
+so you can paste a whole list. You get every token at once, with buttons to
+copy all the setup messages or download them as a spreadsheet.
+
 Click a school to see its details: when it was last active, a day-by-day
 chart, notes (contact person, teams), and **Show token** to see its token
 again any time. Schools added before this feature need **New token** once

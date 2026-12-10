@@ -286,9 +286,9 @@ const PAGE = `<!doctype html>
     <div class="toolbar">
       <h2>Schools <span id="count" class="muted"></span></h2>
       <input id="search" type="search" placeholder="Search schools" aria-label="Search schools">
-      <button id="add" class="primary">Add school</button>
+      <button id="add" class="primary">Add schools</button>
     </div>
-    <table><thead><tr></tr></thead><tbody></tbody></table>
+    <table id="schools"><thead><tr></tr></thead><tbody></tbody></table>
     <div id="empty" class="muted" hidden></div>
   </section>
   <section class="panel" id="backups-panel">
@@ -302,12 +302,15 @@ const PAGE = `<!doctype html>
 <dialog id="detail"></dialog>
 <dialog id="adder">
   <form method="dialog">
-    <h2>Add a school</h2>
-    <p><input id="name" maxlength="80" placeholder="School name" aria-label="School name" style="width:100%" required></p>
-    <div class="actions"><button class="primary" value="ok">Create token</button><button value="cancel" formnovalidate>Cancel</button></div>
+    <h2>Add schools</h2>
+    <p class="muted">One school, or many: put each on its own line, or separate them with commas.
+      (If you use separate lines, commas inside a name are kept.)</p>
+    <p><textarea id="name" placeholder="Marist School&#10;Westminster&#10;Pace Academy" aria-label="School names" style="min-height:180px" required></textarea></p>
+    <div class="actions"><button class="primary" value="ok">Create tokens</button><button value="cancel" formnovalidate>Cancel</button></div>
   </form>
 </dialog>
 <dialog id="tokenbox"></dialog>
+<dialog id="bulkbox"></dialog>
 
 <script>
 const $ = (s) => document.querySelector(s);
@@ -503,7 +506,7 @@ function renderHealth() {
 }
 
 function renderTable() {
-  $("thead tr").replaceChildren(...COLUMNS.map(([key, label]) => {
+  $("#schools thead tr").replaceChildren(...COLUMNS.map(([key, label]) => {
     const th = el("th");
     th.append(button(label + (key === sortKey ? (key === "name" ? " ↑" : " ↓") : ""),
       () => { sortKey = key; renderTable(); }));
@@ -511,9 +514,9 @@ function renderTable() {
   }));
   const q = $("#search").value.trim().toLowerCase();
   const shown = data.schools.filter((s) => s.name.toLowerCase().includes(q)).sort((a, b) =>
-    sortKey === "name" ? a.name.localeCompare(b.name) :
+    sortKey === "name" ? a.name.localeCompare(b.name, undefined, { numeric: true }) :
     sortKey === "last_active" ? activeKey(b).localeCompare(activeKey(a)) : b[sortKey] - a[sortKey]);
-  $("tbody").replaceChildren(...shown.map((school) => {
+  $("#schools tbody").replaceChildren(...shown.map((school) => {
     const row = el("tr");
     for (const [key, label] of COLUMNS) {
       const td = el("td", key === "name" ? undefined : cellText(school, key));
@@ -606,11 +609,7 @@ function copyButton(label, text) {
 }
 
 function showToken(name, token, again) {
-  const message = "CardMirror relay setup for " + name + "\\n\\n" +
-    "In CardMirror, open Settings → Card Sharing and enter:\\n" +
-    "Custom relay URL: " + RELAY + "/relay\\n" +
-    "Custom relay token: " + token + "\\n\\n" +
-    "Please share this token only with your own team.";
+  const message = setupMessage(name, token);
   const actions = el("div", undefined, "actions");
   const message_button = copyButton("Copy message", message);
   message_button.className = "primary";
@@ -693,11 +692,78 @@ async function act(action) {
   catch (e) { alert(e.message); }
 }
 
+// Names from the Add schools box: one per line, or comma separated if it is
+// all on one line. Blank entries and repeats are dropped.
+function parseNames(text) {
+  const parts = text.includes("\\n") ? text.split("\\n") : text.split(",");
+  const seen = new Set(), names = [];
+  for (const part of parts) {
+    const name = part.trim();
+    if (name && !seen.has(name.toLowerCase())) { seen.add(name.toLowerCase()); names.push(name); }
+  }
+  return names;
+}
+function setupMessage(name, token) {
+  return "CardMirror relay setup for " + name + "\\n\\n" +
+    "In CardMirror, open Settings → Card Sharing and enter:\\n" +
+    "Custom relay URL: " + RELAY + "/relay\\n" +
+    "Custom relay token: " + token + "\\n\\n" +
+    "Please share this token only with your own team.";
+}
+function csvCell(text) {
+  return '"' + String(text).split('"').join('""') + '"';
+}
+
+async function addMany(names) {
+  const box = $("#bulkbox"), progress = el("p", "", "muted");
+  box.replaceChildren(el("h2", "Adding schools…"), progress);
+  box.showModal();
+  const made = [], skipped = [];
+  for (const [i, name] of names.entries()) {
+    progress.textContent = "Adding " + (i + 1) + " of " + names.length + ": " + name;
+    if (name.length > 80) { skipped.push([name, "name is longer than 80 characters"]); continue; }
+    try { made.push([name, (await api("/schools", { name })).token]); }
+    catch (e) { skipped.push([name, e.message]); }
+  }
+  await load();
+  const parts = [el("h2", "Added " + made.length + " of " + names.length + " schools")];
+  if (skipped.length) {
+    parts.push(el("p", "Skipped:", "muted"));
+    const list = el("ul");
+    for (const [name, why] of skipped) list.append(el("li", name + " (" + why + ")"));
+    parts.push(list);
+  }
+  const actions = el("div", undefined, "actions");
+  if (made.length) {
+    const lines = made.map(([name, token]) => name + ": " + token).join("\\n");
+    parts.push(el("p", "Each token can also be seen later from the school's details.", "muted"), el("pre", lines));
+    const all = copyButton("Copy all setup messages",
+      made.map(([name, token]) => setupMessage(name, token)).join("\\n\\n----------\\n\\n"));
+    all.className = "primary";
+    const csv = "School,Relay URL,Token\\n" +
+      made.map(([name, token]) => [name, RELAY + "/relay", token].map(csvCell).join(",")).join("\\n") + "\\n";
+    const download = el("a", "Download spreadsheet (CSV)", "button");
+    download.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    download.download = "school-tokens.csv";
+    download.style.padding = "7px 12px";
+    actions.append(all, copyButton("Copy list", lines), download);
+  }
+  actions.append(button("Done", () => box.close()));
+  parts.push(actions);
+  box.replaceChildren(...parts);
+}
+
 $("#add").onclick = () => { $("#name").value = ""; $("#adder").returnValue = ""; $("#adder").showModal(); };
 $("#adder").onclose = () => {
-  const name = $("#name").value.trim();
-  if ($("#adder").returnValue !== "ok" || !name) return;
-  act(async () => showToken(name, (await api("/schools", { name })).token));
+  const names = parseNames($("#name").value);
+  if ($("#adder").returnValue !== "ok" || !names.length) return;
+  if (names.length === 1) {
+    act(async () => showToken(names[0], (await api("/schools", { name: names[0] })).token));
+  } else if (names.length > 200) {
+    alert("That's " + names.length + " schools. Please add at most 200 at a time.");
+  } else {
+    addMany(names).catch((e) => alert(e.message));
+  }
 };
 $("#search").oninput = () => data && renderTable();
 $("#days").onchange = load;
