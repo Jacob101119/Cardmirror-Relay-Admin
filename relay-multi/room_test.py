@@ -152,8 +152,11 @@ async def stage(count):
     try:
         for _ in range(count):
             status, data = await admin.request("POST", "/relay/rooms")
+            if status == 401:
+                raise SystemExit("The relay rejected the token (HTTP 401). Check RELAY_TOKEN.")
             if status != 201:
-                raise SystemExit(f"Could not create a room (HTTP {status}). Check the token.")
+                raise SystemExit(f"Could not create a room (HTTP {status}). Is the relay running? "
+                                 "Try: docker compose ps")
             rooms.append(json.loads(data)["roomId"])
 
         members = [(room, f"{room[:8]}-{i}") for room in rooms for i in range(PER_ROOM)]
@@ -193,7 +196,27 @@ async def stage(count):
     return p95(stats.delays) < 2000 and delivered > 98 and len(stats.errors) <= stats.edits * 0.01
 
 
+async def wait_until_up():
+    """Right after a restart the copies take a few seconds to boot (nginx
+    answers 502 meanwhile), so wait for them instead of failing."""
+    for attempt in range(30):
+        conn = Conn()
+        try:
+            status, _ = await conn.request("POST", "/relay/rooms")  # tries a real copy, not just nginx
+            if status in (201, 401):
+                return
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        if attempt == 0:
+            print("Waiting for the relay to start…")
+        await asyncio.sleep(1)
+    raise SystemExit("The relay is not answering after 30 s. Check: docker compose ps")
+
+
 async def main():
+    await wait_until_up()
     for count in STAGES:
         if not await stage(count):
             print("stopping here")
