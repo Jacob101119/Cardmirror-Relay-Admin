@@ -154,7 +154,26 @@ within about 1–2 minutes. `docker compose start relay3` brings it back, and th
 The checks run on Cloudflare, not on the droplet, so they still work when the
 droplet is completely down. They need the relay's HTTPS address (section 3).
 
+### Current status: alerts are paused
+
+Slack alerts are set up and were tested (a test alert arrived). The every-minute
+check (the cron trigger) was then **deleted on purpose**, because `RELAY_URL` is
+still the placeholder `relay.example.com` and it would alert every hour.
+
+**When the relay is set up (sections 1 and 3), turn alerts back on:**
+
+1. In Cloudflare, Worker → Settings → Variables and Secrets:
+   - change `RELAY_URL` to the real address, without `/relay`
+     (for example `https://relay.yourdomain.com`), and also in `wrangler.toml`;
+   - add `ADMIN_TOKEN` as a **Secret** (the `ADMIN_TOKEN=` line in the server's `.env`).
+2. **Add the cron back:** Worker → Settings → Triggers → add a cron trigger
+   `* * * * *` (or run `npx wrangler deploy`, which restores it from `wrangler.toml`).
+3. Test: `docker compose stop relay3` on the server → Slack alert within 1–2
+   minutes; `docker compose start relay3` → "back up" message.
+
 ## Not done yet
 
+- **Turn alerts back on** once the relay has its real address (section 8,
+  "Current status"). The cron trigger is deleted for now.
 - Moving data from your current relay.
 - A card-sharing load test.
