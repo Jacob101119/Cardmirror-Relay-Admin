@@ -163,6 +163,13 @@ def flush() -> None:
         raise
 
 
+def prune(db) -> None:
+    """Drop per-user rows older than the dashboard's longest range (1 year).
+    Called by the relay's sweeper; the caller commits."""
+    db.query(Seen).filter(Seen.day < date.today() - timedelta(days=366)).delete(
+        synchronize_session=False)
+
+
 def _loop() -> None:
     last_flush = 0.0
     while True:

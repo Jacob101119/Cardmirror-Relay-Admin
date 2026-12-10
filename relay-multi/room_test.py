@@ -13,7 +13,7 @@ import random
 import time
 from urllib.parse import urlsplit
 
-URL = os.getenv("RELAY_URL", "http://107.170.11.30:8410")
+URL = os.getenv("RELAY_URL", "http://127.0.0.1:8410")  # never default to a live server
 STAGES = [int(x) for x in os.getenv("STAGES", "1,5,15,30").split(",")]  # rooms
 SECONDS = float(os.getenv("SECONDS_PER_STAGE", "60"))
 PER_ROOM = int(os.getenv("PER_ROOM", "2"))

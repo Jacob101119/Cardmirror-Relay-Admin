@@ -296,7 +296,7 @@ function copyButton(label, text) {
 function showToken(name, token) {
   const message = "CardMirror relay setup for " + name + "\\n\\n" +
     "In CardMirror, open Settings → Card Sharing and enter:\\n" +
-    "Custom relay URL: " + RELAY + "\\n" +
+    "Custom relay URL: " + RELAY + "/relay\\n" +
     "Custom relay token: " + token + "\\n\\n" +
     "Please share this token only with your own team.";
   const actions = el("div", undefined, "actions");

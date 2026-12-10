@@ -221,6 +221,10 @@ TTL = timedelta(hours=3)
 MAX_PER_POLL = 100
 HEARTBEAT_SECONDS = 25
 STREAM_QUEUE_MAX = 100
+# Cursor frames stop queueing at this depth, so a slow reader always has the
+# remaining slots free for real edits. A skipped cursor position is harmless:
+# the next one replaces it.
+PRESENCE_QUEUE_MAX = 50
 
 # Rooms (collaboration sessions)
 MAX_UPDATE_BYTES = 5 * 1024 * 1024        # one appended blob (chunked client-side above 256 KiB)
@@ -265,11 +269,16 @@ def _push_to_room(room_id: str, frame: dict, skip_sid: Optional[str] = None) -> 
     queues = _room_streams.get(room_id)
     if not queues:
         return
+    kind = frame["t"]
+    # Encode once for the whole room rather than once per recipient.
+    item = (kind, f"data: {json.dumps(frame, separators=(',', ':'))}\n\n")
     for q, sid in list(queues.items()):
         if skip_sid is not None and sid == skip_sid:
             continue
+        if kind == "p" and q.qsize() >= PRESENCE_QUEUE_MAX:
+            continue
         try:
-            q.put_nowait(frame)
+            q.put_nowait(item)
         except asyncio.QueueFull:
             pass
 
@@ -301,6 +310,7 @@ def _sweep(db: Session) -> int:
         else:
             room.tombstoned = True
             room.bytes_used = 0
+    schools.prune(db)
     db.commit()
     return removed
 
@@ -359,6 +369,21 @@ async def _pool_exhausted(_request: Request, _exc: SATimeoutError) -> JSONRespon
     # Shed with a clean 503 — clients retry (send is user-driven; polls
     # retry next interval; streams reconnect with backoff).
     return JSONResponse({"detail": "relay busy, retry shortly"}, status_code=503)
+
+
+class _LiveStream(StreamingResponse):
+    """An SSE response that always runs `cleanup`, including when the client
+    vanishes before the body generator ever starts (its `finally` would not)."""
+
+    def __init__(self, body, cleanup, **kwargs):
+        super().__init__(body, **kwargs)
+        self._cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._cleanup()
 
 
 # ── Auth ─────────────────────────────────────────────────────────────
@@ -421,7 +446,9 @@ async def _min_version_gate(request, call_next):
                     )
     response = await call_next(request)
     school = getattr(request.state, "school", None)
-    if school is not None and response.status_code >= 400:
+    # 404/410 are normal answers (ended rooms, optional endpoints the client
+    # probes), so they are not counted as errors.
+    if school is not None and response.status_code >= 400 and response.status_code not in (404, 410):
         schools.count(school, "errors")
     return response
 
@@ -585,29 +612,30 @@ async def stream_messages(
     schools.seen(school, recipient)
     schools.connected(school, None)
 
-    async def gen() -> AsyncIterator[str]:
-        try:
-            yield "event: hello\ndata: {}\n\n"
-            while True:
-                if await request.is_disconnected() or not schools.token_still_valid(token_hash):
-                    return
-                try:
-                    message = await asyncio.wait_for(
-                        queue.get(), timeout=HEARTBEAT_SECONDS
-                    )
-                    yield f"data: {json.dumps(message, separators=(',', ':'))}\n\n"
-                except asyncio.TimeoutError:
-                    yield ": hb\n\n"
-        finally:
-            schools.disconnected(school, None)
-            peers = _streams.get(recipient)
-            if peers is not None:
-                peers.discard(queue)
-                if not peers:
-                    _streams.pop(recipient, None)
+    def cleanup() -> None:
+        schools.disconnected(school, None)
+        peers = _streams.get(recipient)
+        if peers is not None:
+            peers.discard(queue)
+            if not peers:
+                _streams.pop(recipient, None)
 
-    return StreamingResponse(
+    async def gen() -> AsyncIterator[str]:
+        yield "event: hello\ndata: {}\n\n"
+        while True:
+            if await request.is_disconnected() or not schools.token_still_valid(token_hash):
+                return
+            try:
+                message = await asyncio.wait_for(
+                    queue.get(), timeout=HEARTBEAT_SECONDS
+                )
+                yield f"data: {json.dumps(message, separators=(',', ':'))}\n\n"
+            except asyncio.TimeoutError:
+                yield ": hb\n\n"
+
+    return _LiveStream(
         gen(),
+        cleanup,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -692,8 +720,12 @@ def post_room_update(
     b64 = base64.b64encode(raw).decode("ascii")
     row = RelayRoomUpdate(room_id=room_id, blob=b64)
     db.add(row)
-    room.bytes_used = room.bytes_used + len(raw)
-    room.last_activity = datetime.utcnow()
+    # Add in SQL, not in Python: two simultaneous edits must both be counted.
+    db.query(RelayRoom).filter(RelayRoom.id == room_id).update(
+        {RelayRoom.bytes_used: RelayRoom.bytes_used + len(raw),
+         RelayRoom.last_activity: datetime.utcnow()},
+        synchronize_session=False,
+    )
     db.commit()
     seq = int(row.id)
     schools.count(request.state.school, "edits")
@@ -870,25 +902,26 @@ async def stream_room(
     schools.count(school, "room_joins")
     schools.connected(school, room_id)
 
-    async def gen() -> AsyncIterator[str]:
-        try:
-            yield f'event: hello\ndata: {{"lastSeq":{last_seq}}}\n\n'
-            while True:
-                if await request.is_disconnected() or not schools.token_still_valid(token_hash):
-                    return
-                try:
-                    frame = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_SECONDS)
-                    yield f"data: {json.dumps(frame, separators=(',', ':'))}\n\n"
-                    if frame.get("t") == "end":
-                        return
-                except asyncio.TimeoutError:
-                    yield ": hb\n\n"
-        finally:
-            schools.disconnected(school, room_id)
-            leave()
+    def cleanup() -> None:
+        schools.disconnected(school, room_id)
+        leave()
 
-    return StreamingResponse(
+    async def gen() -> AsyncIterator[str]:
+        yield f'event: hello\ndata: {{"lastSeq":{last_seq}}}\n\n'
+        while True:
+            if await request.is_disconnected() or not schools.token_still_valid(token_hash):
+                return
+            try:
+                kind, data = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_SECONDS)
+                yield data
+                if kind == "end":
+                    return
+            except asyncio.TimeoutError:
+                yield ": hb\n\n"
+
+    return _LiveStream(
         gen(),
+        cleanup,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
