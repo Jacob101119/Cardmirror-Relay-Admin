@@ -163,13 +163,6 @@ def flush() -> None:
         raise
 
 
-def prune(db) -> None:
-    """Drop per-user rows older than the dashboard's longest range (1 year).
-    Called by the relay's sweeper; the caller commits."""
-    db.query(Seen).filter(Seen.day < date.today() - timedelta(days=366)).delete(
-        synchronize_session=False)
-
-
 def _loop() -> None:
     last_flush = 0.0
     while True:
@@ -262,8 +255,9 @@ def _memory() -> dict:
 
 
 @router.get("/overview")
-def overview(days: int = Query(7, ge=1, le=365)) -> dict:
-    since = date.today() - timedelta(days=days - 1)
+def overview(days: int = Query(7, ge=0, le=36500)) -> dict:
+    # days=0 means all time (stats are never deleted).
+    since = date.min if days == 0 else date.today() - timedelta(days=days - 1)
     fresh = datetime.utcnow() - timedelta(seconds=45)
     with _Session() as db:
         schools = {s.id: {"id": s.id, "name": s.name, "enabled": s.enabled}

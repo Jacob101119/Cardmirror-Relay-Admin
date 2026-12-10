@@ -310,7 +310,6 @@ def _sweep(db: Session) -> int:
         else:
             room.tombstoned = True
             room.bytes_used = 0
-    schools.prune(db)
     db.commit()
     return removed
 

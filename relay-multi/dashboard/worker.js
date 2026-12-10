@@ -135,7 +135,7 @@ const PAGE = `<!doctype html>
     <div><h1>Relay Admin</h1><div id="updated" class="muted">Loading…</div></div>
     <label class="muted">Totals for <select id="days">
       <option value="1">today</option><option value="7" selected>last 7 days</option>
-      <option value="30">last 30 days</option><option value="365">last year</option>
+      <option value="30">last 30 days</option><option value="365">last year</option><option value="0">all time</option>
     </select></label>
   </header>
   <div id="status" role="status">Checking the relay…</div>
