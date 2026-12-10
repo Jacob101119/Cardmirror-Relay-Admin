@@ -1,0 +1,7 @@
+name = "relay-admin"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# The HTTPS address of your relay. Must be a domain name, not an IP address.
+RELAY_URL = "https://relay.example.com"

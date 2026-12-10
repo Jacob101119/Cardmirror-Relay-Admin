@@ -1,0 +1,10 @@
+{$DOMAIN} {
+	handle /admin/* {
+		reverse_proxy nginx:8001
+	}
+	handle {
+		reverse_proxy nginx:8000 {
+			flush_interval -1
+		}
+	}
+}

@@ -1,0 +1,86 @@
+x-relay: &relay
+  build: .
+  image: relay-multi
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+  ulimits:
+    nofile: { soft: 65536, hard: 65536 }
+
+x-env: &env
+  DATABASE_URL: postgresql://relay:${POSTGRES_PASSWORD:?set it in .env}@postgres:5432/relay
+  RELAY_TOKEN: ${RELAY_TOKEN:-}
+  ADMIN_TOKEN: ${ADMIN_TOKEN:?set it in .env}
+  STATS_SALT: ${STATS_SALT:?set it in .env}
+  RELAY_PLUGIN_ALLOWLIST: ${RELAY_PLUGIN_ALLOWLIST:-shreerammodi/ebb,shreerammodi/cardmirror-ebb-plugin}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command: postgres -c max_connections=250
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_DB: relay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay"]
+      interval: 5s
+      retries: 20
+
+  relay1:
+    <<: *relay
+    environment:
+      <<: *env
+      INSTANCE: relay1
+      RUN_SWEEPER: "1"
+
+  relay2:
+    <<: *relay
+    environment:
+      <<: *env
+      INSTANCE: relay2
+      RUN_SWEEPER: "0"
+
+  relay3:
+    <<: *relay
+    environment:
+      <<: *env
+      INSTANCE: relay3
+      RUN_SWEEPER: "0"
+
+  relay4:
+    <<: *relay
+    environment:
+      <<: *env
+      INSTANCE: relay4
+      RUN_SWEEPER: "0"
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on: [relay1, relay2, relay3, relay4]
+    volumes: [./nginx/nginx.conf:/etc/nginx/nginx.conf:ro]
+    ports:
+      - "8410:8000"
+      - "127.0.0.1:8411:8001"
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+
+  # HTTPS. Starts only with: docker compose --profile https up -d
+  caddy:
+    image: caddy:2
+    profiles: [https]
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    ports: ["80:80", "443:443"]
+
+volumes:
+  pgdata:
+  caddy_data:

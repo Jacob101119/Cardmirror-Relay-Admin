@@ -1,0 +1,291 @@
+"""Per-school tokens, usage counts and the admin API.
+
+Hot paths only touch in-memory data. A background thread reloads tokens every
+5 s and writes counts to Postgres, so every relay copy sees the same state.
+"""
+import hashlib
+import hmac
+import logging
+import os
+import secrets
+import threading
+import time
+from collections import Counter
+from datetime import date, datetime, timedelta
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, Integer, String, func
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import declarative_base
+
+logger = logging.getLogger("relay.schools")
+Base = declarative_base()
+
+INSTANCE = os.getenv("INSTANCE", "relay1")
+ORIGINAL = -1  # the school id used for RELAY_TOKEN / RELAY_TOKEN_2
+TOTAL = 0      # instance-wide row in relay_instance_stats
+METRICS = ("rooms_created", "room_joins", "edits", "cards_sent", "errors")
+REFRESH_SECONDS = 5
+FLUSH_SECONDS = 10
+
+
+class School(Base):
+    __tablename__ = "relay_schools"
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False, unique=True)
+    token_hash = Column(String, nullable=False, unique=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class Usage(Base):
+    __tablename__ = "relay_usage"
+    day = Column(Date, primary_key=True)
+    school_id = Column(Integer, primary_key=True)
+    metric = Column(String, primary_key=True)
+    count = Column(BigInteger, nullable=False)
+
+
+class Seen(Base):
+    """One row per (day, school, scrambled card-sharing code)."""
+    __tablename__ = "relay_seen"
+    day = Column(Date, primary_key=True)
+    school_id = Column(Integer, primary_key=True)
+    user_hash = Column(String, primary_key=True)
+
+
+class InstanceStat(Base):
+    __tablename__ = "relay_instance_stats"
+    instance = Column(String, primary_key=True)
+    school_id = Column(Integer, primary_key=True)
+    connections = Column(Integer, nullable=False)
+    rooms = Column(Integer, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+
+_lock = threading.Lock()
+_tokens: dict[str, int] = {}  # token hash -> school id
+_counts: Counter = Counter()  # (day, school, metric) -> n
+_seen: set = set()            # (day, school, user hash)
+_live: Counter = Counter()    # (school, room id or None) -> open streams
+_Session = None
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+# ── Hot path (no database) ───────────────────────────────────────────
+
+def lookup(token: str):
+    """Returns (school_id, token_hash), or None if the token is not valid."""
+    digest = _hash(token)
+    school = _tokens.get(digest)
+    return None if school is None else (school, digest)
+
+
+def token_still_valid(digest: str) -> bool:
+    return digest in _tokens
+
+
+def count(school: int, metric: str) -> None:
+    with _lock:
+        _counts[(date.today(), school, metric)] += 1
+
+
+def seen(school: int, code: str) -> None:
+    salt = os.getenv("STATS_SALT", "change-me").encode()
+    user = hmac.new(salt, code.encode(), hashlib.sha256).hexdigest()[:24]
+    with _lock:
+        _seen.add((date.today(), school, user))
+
+
+def connected(school: int, room: str | None) -> None:
+    with _lock:
+        _live[(school, room)] += 1
+
+
+def disconnected(school: int, room: str | None) -> None:
+    with _lock:
+        _live[(school, room)] -= 1
+        if _live[(school, room)] <= 0:
+            del _live[(school, room)]
+
+
+# ── Background sync ──────────────────────────────────────────────────
+
+def refresh_tokens() -> None:
+    global _tokens
+    tokens = {}
+    for name in ("RELAY_TOKEN", "RELAY_TOKEN_2"):
+        if os.getenv(name):
+            tokens[_hash(os.environ[name])] = ORIGINAL
+    with _Session() as db:
+        for school in db.query(School).filter(School.enabled.is_(True)):
+            tokens[school.token_hash] = school.id
+    _tokens = tokens
+
+
+def flush() -> None:
+    global _counts, _seen
+    with _lock:
+        counts, _counts = _counts, Counter()
+        users, _seen = _seen, set()
+        live = dict(_live)
+    try:
+        with _Session() as db:
+            for (day, school, metric), n in sorted(counts.items()):
+                stmt = insert(Usage).values(day=day, school_id=school, metric=metric, count=n)
+                db.execute(stmt.on_conflict_do_update(
+                    index_elements=["day", "school_id", "metric"],
+                    set_={"count": Usage.count + stmt.excluded.count}))
+            for day, school, user in sorted(users):
+                db.execute(insert(Seen).values(day=day, school_id=school, user_hash=user)
+                           .on_conflict_do_nothing())
+            now = datetime.utcnow()
+            db.query(InstanceStat).filter(InstanceStat.instance == INSTANCE).delete()
+            by_school: dict = {TOTAL: [0, set()]}
+            for (school, room), n in live.items():
+                for key in (school, TOTAL):
+                    row = by_school.setdefault(key, [0, set()])
+                    row[0] += n
+                    if room:
+                        row[1].add(room)
+            for school, (connections, rooms) in by_school.items():
+                db.add(InstanceStat(instance=INSTANCE, school_id=school, connections=connections,
+                                    rooms=len(rooms), updated_at=now))
+            db.commit()
+    except Exception:
+        with _lock:  # keep the counts and try again next time
+            _counts.update(counts)
+            _seen.update(users)
+        raise
+
+
+def _loop() -> None:
+    last_flush = 0.0
+    while True:
+        time.sleep(REFRESH_SECONDS)
+        try:
+            refresh_tokens()
+            if time.monotonic() - last_flush >= FLUSH_SECONDS:
+                flush()
+                last_flush = time.monotonic()
+        except Exception as e:
+            logger.warning("sync failed: %s", e)
+
+
+def start(session_factory) -> None:
+    global _Session
+    _Session = session_factory
+    refresh_tokens()
+    flush()
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+# ── Admin API (only reachable through the HTTPS listener) ────────────
+
+def require_admin(authorization: str | None = Header(None)) -> None:
+    expected = os.getenv("ADMIN_TOKEN", "")
+    if len(expected) < 32:
+        raise HTTPException(503, "admin API off: set ADMIN_TOKEN (32+ characters)")
+    if not authorization or not hmac.compare_digest(authorization.encode(), f"Bearer {expected}".encode()):
+        raise HTTPException(401, "bad admin token")
+
+
+router = APIRouter(prefix="/admin", dependencies=[Depends(require_admin)])
+
+
+class NewSchool(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class SchoolChange(BaseModel):
+    enabled: bool
+
+
+def _new_token() -> str:
+    return "cm_" + secrets.token_urlsafe(32)
+
+
+def _get(db, school_id: int) -> School:
+    school = db.get(School, school_id)
+    if school is None:
+        raise HTTPException(404, "no such school")
+    return school
+
+
+@router.post("/schools", status_code=201)
+def add_school(body: NewSchool) -> dict:
+    token = _new_token()
+    with _Session() as db:
+        if db.query(School).filter(School.name == body.name.strip()).first():
+            raise HTTPException(409, "a school with that name already exists")
+        school = School(name=body.name.strip(), token_hash=_hash(token))
+        db.add(school)
+        db.commit()
+        return {"id": school.id, "token": token}  # shown once, only the hash is stored
+
+
+@router.post("/schools/{school_id}")
+def change_school(school_id: int, body: SchoolChange) -> dict:
+    with _Session() as db:
+        _get(db, school_id).enabled = body.enabled
+        db.commit()
+    return {"ok": True}
+
+
+@router.post("/schools/{school_id}/rotate")
+def rotate_token(school_id: int) -> dict:
+    token = _new_token()
+    with _Session() as db:
+        _get(db, school_id).token_hash = _hash(token)
+        db.commit()
+    return {"token": token}
+
+
+def _memory() -> dict:
+    try:
+        with open("/proc/meminfo") as f:
+            info = {line.split(":")[0]: int(line.split()[1]) // 1024 for line in f}
+        return {"total_mb": info["MemTotal"], "available_mb": info["MemAvailable"]}
+    except OSError:
+        return {}
+
+
+@router.get("/overview")
+def overview(days: int = Query(7, ge=1, le=365)) -> dict:
+    since = date.today() - timedelta(days=days - 1)
+    fresh = datetime.utcnow() - timedelta(seconds=45)
+    with _Session() as db:
+        schools = {s.id: {"id": s.id, "name": s.name, "enabled": s.enabled}
+                   for s in db.query(School).order_by(School.name)}
+        schools[ORIGINAL] = {"id": ORIGINAL, "name": "Original token", "enabled": True}
+        for row in schools.values():
+            row.update({m: 0 for m in METRICS}, unique_users=0, connections=0, rooms=0)
+        for school, metric, n in (db.query(Usage.school_id, Usage.metric, func.sum(Usage.count))
+                                  .filter(Usage.day >= since)
+                                  .group_by(Usage.school_id, Usage.metric)):
+            if school in schools:
+                schools[school][metric] = int(n)
+        for school, n in (db.query(Seen.school_id, func.count(func.distinct(Seen.user_hash)))
+                          .filter(Seen.day >= since).group_by(Seen.school_id)):
+            if school in schools:
+                schools[school]["unique_users"] = n
+        copies = []
+        # A room lives on exactly one copy, but its card-share streams do not
+        # carry a room, so summing across copies never double counts rooms.
+        for stat in db.query(InstanceStat).order_by(InstanceStat.instance):
+            up = stat.updated_at >= fresh
+            if stat.school_id == TOTAL:
+                copies.append({"name": stat.instance, "up": up,
+                               "connections": stat.connections if up else 0,
+                               "rooms": stat.rooms if up else 0})
+            elif up and stat.school_id in schools:
+                schools[stat.school_id]["connections"] += stat.connections
+                schools[stat.school_id]["rooms"] += stat.rooms
+    return {"days": days,
+            "server": {"load": round(os.getloadavg()[0], 2), "cpus": os.cpu_count(), **_memory()},
+            "copies": copies,
+            "schools": list(schools.values())}
