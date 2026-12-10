@@ -86,6 +86,37 @@ Copy a backup off the droplet now and then (`scp`), since a lost droplet loses
 these too. To restore: `gunzip -c FILE | docker compose exec -T postgres psql -U relay relay`
 on a fresh database.
 
+## 7. Capacity comparison on your own computer (Docker Desktop)
+
+A Mac can't tell you the droplet's real capacity (its cores are faster and
+Docker Desktop's networking is slower), but it can tell you **how much better
+4 copies on 4 cores do than 1 copy on 1 core**. Multiply your real droplet
+number (about 150 users on 1 core) by that.
+
+First, in Docker Desktop → Settings → Resources, give Docker **at least 4 CPUs**.
+Then, in `relay-multi/` (after `./setup.sh` has made `.env`):
+
+1. One copy, one core:
+
+       docker compose -f docker-compose.yml -f cpu-test-1core.yml up -d --build
+       ulimit -n 4096
+       STAGES=25,50,75,100,150,200 RELAY_URL=http://127.0.0.1:8410 python3 room_test.py
+
+   Note the users in the last stage before it says "stopping here". Call it X.
+
+2. Four copies, four cores:
+
+       docker compose -f docker-compose.yml -f cpu-test-4core.yml up -d
+       STAGES=100,200,300,400,500,600,800 RELAY_URL=http://127.0.0.1:8410 python3 room_test.py
+
+   Same thing. Call it Y.
+
+3. Droplet estimate for 4 cores ≈ **150 × Y ÷ X**.
+
+`STAGES` counts rooms; the output shows the number of users. Run both with the same `PER_ROOM` (repeat with `PER_ROOM=10` for big rooms) and
+close other heavy apps while testing. `./deploy.sh` puts everything back to normal.
+The droplet test in section 2 is still the real answer; this is just a cheap preview.
+
 ## Not done yet
 
 - Alerts when something goes down.

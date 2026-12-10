@@ -1,0 +1,16 @@
+# Capacity test: ONE relay copy, everything squeezed onto ONE core
+# (like the old $8 droplet). For comparing against cpu-test-4core.yml on
+# your own computer, not for the real server. See README section 7.
+#
+#   docker compose -f docker-compose.yml -f cpu-test-1core.yml up -d --build
+#
+# nginx sends all traffic to relay1; relay2-4 still start but sit idle.
+services:
+  postgres: { cpuset: "0" }
+  relay1: { cpuset: "0" }
+  relay2: { cpuset: "0" }
+  relay3: { cpuset: "0" }
+  relay4: { cpuset: "0" }
+  nginx:
+    cpuset: "0"
+    volumes: [./nginx/nginx-1copy.conf:/etc/nginx/nginx.conf:ro]

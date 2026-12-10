@@ -1,0 +1,12 @@
+# Capacity test: all FOUR relay copies sharing FOUR cores with nginx and
+# Postgres (like a 4 vCPU droplet). Compare with cpu-test-1core.yml.
+# See README section 7.
+#
+#   docker compose -f docker-compose.yml -f cpu-test-4core.yml up -d --build
+services:
+  postgres: { cpuset: "0-3" }
+  relay1: { cpuset: "0-3" }
+  relay2: { cpuset: "0-3" }
+  relay3: { cpuset: "0-3" }
+  relay4: { cpuset: "0-3" }
+  nginx: { cpuset: "0-3" }
