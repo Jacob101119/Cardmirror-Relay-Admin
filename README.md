@@ -138,15 +138,14 @@ Pick where alerts go:
 - **Discord:** channel settings → Integrations → Webhooks → New webhook → Copy URL.
 - **Slack:** an incoming webhook URL (`https://hooks.slack.com/...`).
 
-Then, in `relay-multi/dashboard/`:
-
-    npx wrangler kv namespace create STATE
-
-Copy the `id` it prints into `wrangler.toml` and remove the `#` from the three
-`[[kv_namespaces]]` lines. Then:
+The `STATE` storage the Worker uses is already created and listed in
+`wrangler.toml`. Then, in `relay-multi/dashboard/`:
 
     npx wrangler secret put ALERT_WEBHOOK     # paste the URL from above
     npx wrangler deploy
+
+(Or on the Cloudflare website: Worker → Settings → Variables and Secrets → Add,
+type Secret, name `ALERT_WEBHOOK`.)
 
 To test it, on the server run `docker compose stop relay3`. An alert should arrive
 within about 1–2 minutes. `docker compose start relay3` brings it back, and the

@@ -11,9 +11,8 @@ RELAY_URL = "https://relay.example.com"
 [triggers]
 crons = ["* * * * *"]
 
-# Remembers whether an alert was already sent. Create it with
-#   npx wrangler kv namespace create STATE
-# then remove the # from the three lines below and paste the id it prints.
-# [[kv_namespaces]]
-# binding = "STATE"
-# id = "paste-the-id-here"
+# Remembers whether an alert was already sent (the STATE namespace in
+# Cloudflare: Storage & databases -> Workers KV). The id is not secret.
+[[kv_namespaces]]
+binding = "STATE"
+id = "5080bde199af417c849f0daca19b2a1b"
