@@ -8,6 +8,7 @@ import hmac
 import logging
 import os
 import secrets
+import shutil
 import threading
 import time
 from collections import Counter
@@ -254,6 +255,17 @@ def _memory() -> dict:
         return {}
 
 
+def _disk() -> dict:
+    """Space on the server's disk. Inside the container "/" sits on the same
+    disk as Docker's data (the database and its volume), so this is the number
+    that matters when the disk fills up."""
+    try:
+        usage = shutil.disk_usage("/")
+        return {"disk_total_gb": round(usage.total / 1e9, 1), "disk_free_gb": round(usage.free / 1e9, 1)}
+    except OSError:
+        return {}
+
+
 @router.get("/overview")
 def overview(days: int = Query(7, ge=0, le=36500)) -> dict:
     # days=0 means all time (stats are never deleted).
@@ -287,6 +299,6 @@ def overview(days: int = Query(7, ge=0, le=36500)) -> dict:
                 schools[stat.school_id]["connections"] += stat.connections
                 schools[stat.school_id]["rooms"] += stat.rooms
     return {"days": days,
-            "server": {"load": round(os.getloadavg()[0], 2), "cpus": os.cpu_count(), **_memory()},
+            "server": {"load": round(os.getloadavg()[0], 2), "cpus": os.cpu_count(), **_memory(), **_disk()},
             "copies": copies,
             "schools": list(schools.values())}

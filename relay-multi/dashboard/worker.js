@@ -8,7 +8,7 @@
 // topic URL) when something is wrong, and again when it recovers. Needs the
 // STATE KV namespace from wrangler.toml. Without both it does nothing.
 // ADMIN_TOKEN is optional here: without it, only "is the relay up" is checked,
-// not whether each relay copy is reporting.
+// not whether each relay copy is reporting or the disk / memory is nearly full.
 
 const STATE_KEY = "health";
 const REMIND_MS = 60 * 60 * 1000; // repeat the alert hourly while still down
@@ -16,6 +16,8 @@ const REMIND_MS = 60 * 60 * 1000; // repeat the alert hourly while still down
 // nothing. Done inside one run because KV storage can take a minute or more to
 // show a change, so a note saved one minute may not be readable the next.
 const CONFIRM_MS = 20 * 1000;
+// Alert when free disk space or free memory drops below this share of the total.
+const LOW_SPACE = 0.1;
 
 async function checkRelay(env) {
   const base = env.RELAY_URL.replace(/\/$/, "");
@@ -31,10 +33,20 @@ async function checkRelay(env) {
   try {
     const reply = await get("/admin/overview?days=1", { Authorization: `Bearer ${env.ADMIN_TOKEN}` });
     if (!reply.ok) return [`admin API answers ${reply.status} (database down?)`];
-    const { copies } = await reply.json();
-    if (!copies.length) return ["no relay copies are reporting"];
+    const { copies, server = {} } = await reply.json();
+    // Keep these texts free of changing numbers: a different text counts as a
+    // new problem and sends another alert. The dashboard shows the numbers.
+    const problems = [];
     const down = copies.filter((c) => !c.up).map((c) => c.name);
-    return down.length ? [`${down.join(", ")} not reporting`] : [];
+    if (!copies.length) problems.push("no relay copies are reporting");
+    else if (down.length) problems.push(`${down.join(", ")} not reporting`);
+    if (server.disk_total_gb > 0 && server.disk_free_gb < server.disk_total_gb * LOW_SPACE) {
+      problems.push("disk almost full (under 10% free)");
+    }
+    if (server.total_mb > 0 && server.available_mb < server.total_mb * LOW_SPACE) {
+      problems.push("memory almost full (under 10% free)");
+    }
+    return problems;
   } catch (e) {
     return [`admin API unreachable (${why(e)})`];
   }
@@ -74,7 +86,7 @@ async function monitor(env, now = Date.now()) {
   console.log(`relay check: ${list || "ok"}${alerted ? " (alert already sent)" : ""}`);
   const ago = (t) => `${Math.max(1, Math.round((now - t) / 60000))} min`;
   if (!problems.length) {
-    if (alerted && !(await notify(env, `✅ Relay is back up (problem lasted ${ago(prev.since)}).`))) return;
+    if (alerted && !(await notify(env, `✅ Relay problem fixed, everything looks normal again (lasted ${ago(prev.since)}).`))) return;
     if (prev) await env.STATE.delete(STATE_KEY);
     return;
   }
@@ -303,11 +315,13 @@ function renderHealth() {
   const down = copies.filter((c) => !c.up).map((c) => c.name);
   const busy = s.load > s.cpus;
   const lowRam = s.total_mb > 0 && s.available_mb < s.total_mb * 0.1;
+  const lowDisk = s.disk_total_gb > 0 && s.disk_free_gb < s.disk_total_gb * 0.1;
   const problems = [];
   if (!copies.length) problems.push("no relay copies are reporting");
   if (down.length) problems.push(down.join(", ") + " not reporting");
   if (busy) problems.push("server load is above its core count");
   if (lowRam) problems.push("RAM is nearly full");
+  if (lowDisk) problems.push("disk is nearly full");
   setStatus(problems);
 
   const sum = (key) => data.schools.reduce((n, x) => n + x[key], 0);
@@ -318,7 +332,9 @@ function renderHealth() {
     tile("Rooms now", num(rooms), "with someone in them"),
     tile("Card sends", num(sum("cards_sent")), num(sum("errors")) + " errors"),
     tile("Server load", s.load, "of " + s.cpus + " cores", busy),
-    tile("Free RAM", s.available_mb === undefined ? "?" : num(s.available_mb), "MB", lowRam));
+    tile("Free RAM", s.available_mb === undefined ? "?" : num(s.available_mb), "MB", lowRam),
+    tile("Free disk", s.disk_free_gb === undefined ? "?" : num(s.disk_free_gb),
+      s.disk_total_gb === undefined ? "GB" : "GB of " + num(s.disk_total_gb), lowDisk));
   $("#copies").replaceChildren(...copies.map((c) =>
     el("span", c.name + (c.up ? " · " + c.rooms + " rooms" : " · DOWN"), "chip" + (c.up ? "" : " bad"))));
 }

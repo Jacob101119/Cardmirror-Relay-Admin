@@ -122,11 +122,12 @@ The droplet test in section 2 is still the real answer; this is just a cheap pre
 The dashboard Worker checks the relay every minute. If something is wrong, it
 checks again 20 seconds later (so a short blip sends nothing) and then alerts you; it repeats hourly while the problem lasts
 and sends a message when it's fixed. It catches: the server unreachable, the relay
-not answering, the database down (the admin API fails), and any relay copy that
-stopped reporting.
+not answering, the database down (the admin API fails), any relay copy that
+stopped reporting, and the server's disk or memory under 10% free. Disk space
+also shows on the dashboard.
 
-The relay-copy check needs `ADMIN_TOKEN`; without it (for example before the
-relay is set up) the Worker still checks that the relay is up and alerts if not.
+The relay-copy, disk and memory checks need `ADMIN_TOKEN`; without it (for example
+before the relay is set up) the Worker still checks that the relay is up and alerts if not.
 If nothing arrives, open the Worker's Logs in Cloudflare: every check logs a line
 (`relay check: ...`, `alert sent` or `alert failed`), or which setting is missing.
 
