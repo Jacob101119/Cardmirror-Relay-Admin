@@ -285,6 +285,20 @@ s, u1 = req(P1, "GET", f"/admin/usage?days=0&school={THIRD_ID}", token=ADMIN)
 check("usage for one school, all time", s == 200 and all(d["cards_sent"] == 0 for d in u1["days"]), str(u1)[:200])
 s, ua = req(P1, "GET", "/admin/usage?days=0", token=ADMIN)
 check("usage all time ends today", s == 200 and ua["days"][-1]["day"] == time.strftime("%Y-%m-%d"))
+s, b = req(P1, "POST", "/admin/schools", {"name": "Email High", "email": " coach@email.edu "}, token=ADMIN)
+EMAIL_ID = b["id"]
+check("add school with email", s == 201, str(b))
+check("bad email -> 422", req(P1, "POST", "/admin/schools", {"name": "Bad Mail", "email": "nope"}, token=ADMIN)[0] == 422)
+check("change email", req(P1, "POST", f"/admin/schools/{SID}", {"email": "lee@school.org"}, token=ADMIN)[0] == 200)
+check("bad email change -> 422", req(P1, "POST", f"/admin/schools/{SID}", {"email": "a b@c.d"}, token=ADMIN)[0] == 422)
+ov = req(P1, "GET", "/admin/overview", token=ADMIN)[1]
+by = {x["id"]: x for x in ov["schools"]}
+check("emails saved and trimmed, notes kept", by[EMAIL_ID]["email"] == "coach@email.edu"
+      and by[SID]["email"] == "lee@school.org" and by[SID]["notes"] == "Coach: Ms. Lee", str(by[SID]))
+check("bad school name not created", "Bad Mail" not in [x["name"] for x in ov["schools"]])
+req(P1, "POST", f"/admin/schools/{SID}", {"email": ""}, token=ADMIN)
+check("empty email clears it", next(x for x in req(P1, "GET", "/admin/overview", token=ADMIN)[1]["schools"]
+                                    if x["id"] == SID)["email"] == "")
 req(P1, "POST", f"/admin/schools/{THIRD_ID}/rotate", token=ADMIN)
 check("rotated token is the one shown",
       req(P1, "GET", f"/admin/schools/{THIRD_ID}/token", token=ADMIN)[1]["token"] != THIRD)

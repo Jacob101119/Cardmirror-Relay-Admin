@@ -44,12 +44,14 @@ class School(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     token_enc = Column(String, nullable=True)  # encrypted token, so the dashboard can show it again
     notes = Column(String, nullable=True)
+    email = Column(String, nullable=True)  # contact for the school
 
 
 # Columns added after the first release; main.py runs these on Postgres.
 MIGRATIONS = [
     "ALTER TABLE relay_schools ADD COLUMN IF NOT EXISTS token_enc VARCHAR",
     "ALTER TABLE relay_schools ADD COLUMN IF NOT EXISTS notes VARCHAR",
+    "ALTER TABLE relay_schools ADD COLUMN IF NOT EXISTS email VARCHAR",
 ]
 
 
@@ -233,13 +235,26 @@ def require_admin(authorization: str | None = Header(None)) -> None:
 router = APIRouter(prefix="/admin", dependencies=[Depends(require_admin)])
 
 
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _clean_email(email: str | None) -> str | None:
+    """'' clears it. Only a basic shape check: something@something.tld"""
+    email = (email or "").strip()
+    if email and not _EMAIL.match(email):
+        raise HTTPException(422, f"'{email[:60]}' doesn't look like an email address")
+    return email or None
+
+
 class NewSchool(BaseModel):
     name: str = Field(min_length=1, max_length=80)
+    email: str | None = Field(None, max_length=254)
 
 
 class SchoolChange(BaseModel):
     enabled: bool | None = None
     notes: str | None = Field(None, max_length=2000)
+    email: str | None = Field(None, max_length=254)
 
 
 def _new_token() -> str:
@@ -256,10 +271,11 @@ def _get(db, school_id: int) -> School:
 @router.post("/schools", status_code=201)
 def add_school(body: NewSchool) -> dict:
     token = _new_token()
+    email = _clean_email(body.email)
     with _Session() as db:
         if db.query(School).filter(School.name == body.name.strip()).first():
             raise HTTPException(409, "a school with that name already exists")
-        school = School(name=body.name.strip(), token_hash=_hash(token), token_enc=_encrypt(token))
+        school = School(name=body.name.strip(), token_hash=_hash(token), token_enc=_encrypt(token), email=email)
         db.add(school)
         db.commit()
         return {"id": school.id, "token": token}
@@ -273,6 +289,8 @@ def change_school(school_id: int, body: SchoolChange) -> dict:
             school.enabled = body.enabled
         if body.notes is not None:
             school.notes = body.notes.strip() or None
+        if body.email is not None:
+            school.email = _clean_email(body.email)
         db.commit()
     return {"ok": True}
 
@@ -326,9 +344,9 @@ def overview(days: int = Query(7, ge=0, le=36500)) -> dict:
     since = date.min if days == 0 else date.today() - timedelta(days=days - 1)
     fresh = datetime.utcnow() - timedelta(seconds=45)
     with _Session() as db:
-        schools = {s.id: {"id": s.id, "name": s.name, "enabled": s.enabled, "notes": s.notes or ""}
+        schools = {s.id: {"id": s.id, "name": s.name, "enabled": s.enabled, "notes": s.notes or "", "email": s.email or ""}
                    for s in db.query(School).order_by(School.name)}
-        schools[ORIGINAL] = {"id": ORIGINAL, "name": "Original token", "enabled": True, "notes": ""}
+        schools[ORIGINAL] = {"id": ORIGINAL, "name": "Original token", "enabled": True, "notes": "", "email": ""}
         for row in schools.values():
             row.update({m: 0 for m in METRICS}, unique_users=0, connections=0, rooms=0, last_active=None)
         # Last day with any activity, over all time (not just the chosen range).

@@ -285,7 +285,7 @@ const PAGE = `<!doctype html>
   <section class="panel">
     <div class="toolbar">
       <h2>Schools <span id="count" class="muted"></span></h2>
-      <input id="search" type="search" placeholder="Search schools" aria-label="Search schools">
+      <input id="search" type="search" placeholder="Search name or email" aria-label="Search schools">
       <button id="add" class="primary">Add schools</button>
     </div>
     <table id="schools"><thead><tr></tr></thead><tbody></tbody></table>
@@ -304,8 +304,8 @@ const PAGE = `<!doctype html>
   <form method="dialog">
     <h2>Add schools</h2>
     <p class="muted">One school, or many: put each on its own line, or separate them with commas.
-      (If you use separate lines, commas inside a name are kept.)</p>
-    <p><textarea id="name" placeholder="Marist School&#10;Westminster&#10;Pace Academy" aria-label="School names" style="min-height:180px" required></textarea></p>
+      To add a contact email, put it after the name with a comma (or paste two columns from a spreadsheet).</p>
+    <p><textarea id="name" placeholder="Marist School, coach@marist.edu&#10;Westminster, debate@westminster.net&#10;Pace Academy" aria-label="School names and emails" style="min-height:180px" required></textarea></p>
     <div class="actions"><button class="primary" value="ok">Create tokens</button><button value="cancel" formnovalidate>Cancel</button></div>
   </form>
 </dialog>
@@ -513,7 +513,7 @@ function renderTable() {
     return th;
   }));
   const q = $("#search").value.trim().toLowerCase();
-  const shown = data.schools.filter((s) => s.name.toLowerCase().includes(q)).sort((a, b) =>
+  const shown = data.schools.filter((s) => (s.name + " " + (s.email || "")).toLowerCase().includes(q)).sort((a, b) =>
     sortKey === "name" ? a.name.localeCompare(b.name, undefined, { numeric: true }) :
     sortKey === "last_active" ? activeKey(b).localeCompare(activeKey(a)) : b[sortKey] - a[sortKey]);
   $("#schools tbody").replaceChildren(...shown.map((school) => {
@@ -554,31 +554,40 @@ function openDetail(id) {
     if (openId === id) barChart(chartBox, reply.days, $("#metric").value);
   }).catch((e) => chartBox.replaceChildren(el("p", e.message, "muted")));
   if (school.id > 0) {
+    const email = el("input");
+    email.type = "email";
+    email.value = school.email || "";
+    email.maxLength = 254;
+    email.placeholder = "Contact email";
+    email.setAttribute("aria-label", "Contact email");
+    email.style.width = "100%";
+    email.style.marginBottom = "8px";
     const notes = el("textarea");
     notes.value = school.notes || "";
     notes.maxLength = 2000;
     notes.placeholder = "Notes: contact person, which teams use it…";
     notes.setAttribute("aria-label", "Notes");
     const saved = el("span", "", "muted");
-    const save = button("Save notes", async () => {
+    const save = button("Save", async () => {
       try {
-        await api("/schools/" + id, { notes: notes.value });
+        await api("/schools/" + id, { notes: notes.value, email: email.value });
         school.notes = notes.value.trim();
+        school.email = email.value.trim();
         saved.textContent = "Saved";
       } catch (e) { alert(e.message); }
     });
-    notes.oninput = () => { saved.textContent = ""; };
+    notes.oninput = email.oninput = () => { saved.textContent = ""; };
     const row = el("div", undefined, "actions");
     row.style.alignItems = "center";
     row.append(save, saved);
-    parts.push(notes, row);
+    parts.push(email, notes, row);
   }
   const actions = el("div", undefined, "actions");
   actions.append(button("Show token", async () => {
     try {
       const token = (await api("/schools/" + id + "/token")).token;
       $("#detail").close();
-      showToken(school.name, token, true);
+      showToken(school.name, token, true, school.email);
     } catch (e) { alert(e.message); }
   }));
   if (school.id > 0) {
@@ -591,7 +600,7 @@ function openDetail(id) {
         if (!confirm("Replace the token for " + school.name + "? The old one stops working.")) return;
         const token = (await api("/schools/" + id + "/rotate", {})).token;
         $("#detail").close();
-        showToken(school.name, token);
+        showToken(school.name, token, false, school.email);
       })));
   }
   actions.append(button("Close", () => $("#detail").close()));
@@ -608,12 +617,21 @@ function copyButton(label, text) {
   return b;
 }
 
-function showToken(name, token, again) {
+function mailLink(email, name, message) {
+  const a = el("a", "Email it to " + email, "button");
+  a.href = "mailto:" + encodeURIComponent(email) + "?subject=" + encodeURIComponent("CardMirror relay setup for " + name) +
+    "&body=" + encodeURIComponent(message);
+  a.style.padding = "7px 12px";
+  return a;
+}
+function showToken(name, token, again, email) {
   const message = setupMessage(name, token);
   const actions = el("div", undefined, "actions");
   const message_button = copyButton("Copy message", message);
   message_button.className = "primary";
-  actions.append(message_button, copyButton("Copy token only", token), button("Done", () => $("#tokenbox").close()));
+  actions.append(message_button, copyButton("Copy token only", token));
+  if (email) actions.append(mailLink(email, name, message));
+  actions.append(button("Done", () => $("#tokenbox").close()));
   $("#tokenbox").replaceChildren(el("h2", "Token for " + name),
     el("p", again ? "Anyone with this token can use the relay as " + name + ", so share it only with their team."
       : "You can see it again any time from the school's details.", "muted"), el("pre", message), actions);
@@ -694,14 +712,29 @@ async function act(action) {
 
 // Names from the Add schools box: one per line, or comma separated if it is
 // all on one line. Blank entries and repeats are dropped.
-function parseNames(text) {
-  const parts = text.includes("\\n") ? text.split("\\n") : text.split(",");
-  const seen = new Set(), names = [];
-  for (const part of parts) {
-    const name = part.trim();
-    if (name && !seen.has(name.toLowerCase())) { seen.add(name.toLowerCase()); names.push(name); }
+// Each line is "name" or "name, email" (or name and email in two pasted
+// spreadsheet columns). All on one line: comma separated, and an email
+// right after a name belongs to it.
+function parseSchools(text) {
+  const out = [], seen = new Set();
+  const add = (name, email) => {
+    name = name.trim();
+    if (name && !seen.has(name.toLowerCase())) { seen.add(name.toLowerCase()); out.push({ name: name, email: email.trim() }); }
+  };
+  if (text.includes("\\n")) {
+    for (const line of text.split("\\n")) {
+      const cut = Math.max(line.lastIndexOf(","), line.lastIndexOf("\\t"));
+      if (cut > -1 && line.slice(cut + 1).includes("@")) add(line.slice(0, cut), line.slice(cut + 1));
+      else add(line, "");
+    }
+  } else {
+    const items = text.split(",").map((x) => x.trim()).filter(Boolean);
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].includes("@")) continue;
+      add(items[i], items[i + 1] && items[i + 1].includes("@") ? items[i + 1] : "");
+    }
   }
-  return names;
+  return out;
 }
 function setupMessage(name, token) {
   return "CardMirror relay setup for " + name + "\\n\\n" +
@@ -714,19 +747,19 @@ function csvCell(text) {
   return '"' + String(text).split('"').join('""') + '"';
 }
 
-async function addMany(names) {
+async function addMany(schools) {
   const box = $("#bulkbox"), progress = el("p", "", "muted");
   box.replaceChildren(el("h2", "Adding schools…"), progress);
   box.showModal();
   const made = [], skipped = [];
-  for (const [i, name] of names.entries()) {
-    progress.textContent = "Adding " + (i + 1) + " of " + names.length + ": " + name;
+  for (const [i, { name, email }] of schools.entries()) {
+    progress.textContent = "Adding " + (i + 1) + " of " + schools.length + ": " + name;
     if (name.length > 80) { skipped.push([name, "name is longer than 80 characters"]); continue; }
-    try { made.push([name, (await api("/schools", { name })).token]); }
+    try { made.push([name, (await api("/schools", { name, email })).token, email]); }
     catch (e) { skipped.push([name, e.message]); }
   }
   await load();
-  const parts = [el("h2", "Added " + made.length + " of " + names.length + " schools")];
+  const parts = [el("h2", "Added " + made.length + " of " + schools.length + " schools")];
   if (skipped.length) {
     parts.push(el("p", "Skipped:", "muted"));
     const list = el("ul");
@@ -735,13 +768,13 @@ async function addMany(names) {
   }
   const actions = el("div", undefined, "actions");
   if (made.length) {
-    const lines = made.map(([name, token]) => name + ": " + token).join("\\n");
+    const lines = made.map(([name, token, email]) => name + (email ? " (" + email + ")" : "") + ": " + token).join("\\n");
     parts.push(el("p", "Each token can also be seen later from the school's details.", "muted"), el("pre", lines));
     const all = copyButton("Copy all setup messages",
       made.map(([name, token]) => setupMessage(name, token)).join("\\n\\n----------\\n\\n"));
     all.className = "primary";
-    const csv = "School,Relay URL,Token\\n" +
-      made.map(([name, token]) => [name, RELAY + "/relay", token].map(csvCell).join(",")).join("\\n") + "\\n";
+    const csv = "School,Email,Relay URL,Token\\n" +
+      made.map(([name, token, email]) => [name, email, RELAY + "/relay", token].map(csvCell).join(",")).join("\\n") + "\\n";
     const download = el("a", "Download spreadsheet (CSV)", "button");
     download.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     download.download = "school-tokens.csv";
@@ -755,14 +788,15 @@ async function addMany(names) {
 
 $("#add").onclick = () => { $("#name").value = ""; $("#adder").returnValue = ""; $("#adder").showModal(); };
 $("#adder").onclose = () => {
-  const names = parseNames($("#name").value);
-  if ($("#adder").returnValue !== "ok" || !names.length) return;
-  if (names.length === 1) {
-    act(async () => showToken(names[0], (await api("/schools", { name: names[0] })).token));
-  } else if (names.length > 200) {
-    alert("That's " + names.length + " schools. Please add at most 200 at a time.");
+  const schools = parseSchools($("#name").value);
+  if ($("#adder").returnValue !== "ok" || !schools.length) return;
+  if (schools.length === 1) {
+    const one = schools[0];
+    act(async () => showToken(one.name, (await api("/schools", one)).token, false, one.email));
+  } else if (schools.length > 200) {
+    alert("That's " + schools.length + " schools. Please add at most 200 at a time.");
   } else {
-    addMany(names).catch((e) => alert(e.message));
+    addMany(schools).catch((e) => alert(e.message));
   }
 };
 $("#search").oninput = () => data && renderTable();
